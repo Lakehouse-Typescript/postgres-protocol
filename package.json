@@ -1,0 +1,85 @@
+{
+  "name": "postgres-protocol",
+  "version": "0.1.0",
+  "description": "PostgreSQL protocol clients, servers, connection pools, and replication for Node.js.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/postgres-protocol.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/postgres-protocol#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/postgres-protocol/issues"
+  },
+  "keywords": [
+    "postgres",
+    "postgresql",
+    "protocol",
+    "wire-protocol",
+    "client",
+    "server",
+    "replication",
+    "typescript",
+    "nodejs"
+  ],
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol/index.d.ts",
+      "default": "./dist/protocol/index.js"
+    },
+    "./wire": {
+      "types": "./dist/wire.d.ts",
+      "default": "./dist/wire.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./pool": {
+      "types": "./dist/pool.d.ts",
+      "default": "./dist/pool.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./replication": {
+      "types": "./dist/replication/index.d.ts",
+      "default": "./dist/replication/index.js"
+    },
+    "./output": {
+      "types": "./dist/output.d.ts",
+      "default": "./dist/output.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "default": "./dist/types.js"
+    },
+    "./auth": {
+      "types": "./dist/auth.d.ts",
+      "default": "./dist/auth.js"
+    }
+  },
+  "scripts": {
+    "prepack": "npm run build",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "typescript": "^5.9.3"
+  }
+}
