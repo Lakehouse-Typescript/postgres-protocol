@@ -61,23 +61,15 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
           }
           case 'c':
             assertEmpty(message.body, 'CopyDone');
-            await this.finishCopyBoth();
+            await this.finishCopyBoth(true);
             return { done: true, value: undefined };
-          case 'S':
-            this.transport.onParameterStatus(message.body);
-            break;
-          case 'K':
-            this.transport.onBackendKey(message.body);
-            break;
-          case 'A':
-            this.transport.onNotification(message.body);
-            break;
-          case 'N':
-            break;
           case 'E':
             throw decodeErrorResponse(message.body);
           default:
-            throw new PostgresProtocolError('Unexpected server message during replication: ' + message.type);
+            if (!this.handleCommonMessage(message)) {
+              throw new PostgresProtocolError('Unexpected server message during replication: ' + message.type);
+            }
+            break;
         }
       }
     } catch (cause) {
@@ -149,7 +141,7 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
     }
     this.reading = true;
     try {
-      await this.finishCopyBoth();
+      await this.finishCopyBoth(false);
     } catch (cause) {
       this.finished = true;
       this.transport.destroy();
@@ -177,37 +169,75 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
     throw error;
   }
 
-  private async finishCopyBoth(): Promise<void> {
+  private async finishCopyBoth(serverCopyDoneReceived: boolean): Promise<void> {
     await this.transport.sendCopyDone();
+    let resultColumnCount: number | undefined;
     for (;;) {
       const message = await this.transport.readMessage();
       switch (message.type) {
+        case 'd':
+          if (serverCopyDoneReceived) {
+            throw new PostgresProtocolError('Received CopyData after replication CopyDone');
+          }
+          decodeReplicationCopyData(message.body);
+          break;
+        case 'c':
+          assertEmpty(message.body, 'CopyDone');
+          if (serverCopyDoneReceived) {
+            throw new PostgresProtocolError('Received multiple replication CopyDone messages');
+          }
+          serverCopyDoneReceived = true;
+          break;
+        case 'T':
+          resultColumnCount = readRowDescriptionColumnCount(message.body);
+          break;
+        case 'D':
+          if (resultColumnCount === undefined) {
+            throw new PostgresProtocolError('Received DataRow without a RowDescription while ending replication');
+          }
+          validateDataRow(message.body, resultColumnCount);
+          break;
         case 'C':
           readCommandComplete(message.body);
+          resultColumnCount = undefined;
           break;
         case 'I':
           assertEmpty(message.body, 'EmptyQueryResponse');
+          resultColumnCount = undefined;
           break;
         case 'Z':
           this.transport.onReadyStatus(message.body);
+          if (!serverCopyDoneReceived) {
+            throw new PostgresProtocolError('Replication ended before server CopyDone');
+          }
           this.finished = true;
           return;
-        case 'S':
-          this.transport.onParameterStatus(message.body);
-          break;
-        case 'K':
-          this.transport.onBackendKey(message.body);
-          break;
-        case 'A':
-          this.transport.onNotification(message.body);
-          break;
-        case 'N':
-          break;
         case 'E':
           throw decodeErrorResponse(message.body);
         default:
-          throw new PostgresProtocolError('Unexpected server message after replication CopyDone: ' + message.type);
+          if (!this.handleCommonMessage(message)) {
+            throw new PostgresProtocolError('Unexpected server message after replication CopyDone: ' + message.type);
+          }
+          break;
       }
+    }
+  }
+
+  private handleCommonMessage(message: BackendMessage): boolean {
+    switch (message.type) {
+      case 'S':
+        this.transport.onParameterStatus(message.body);
+        return true;
+      case 'K':
+        this.transport.onBackendKey(message.body);
+        return true;
+      case 'A':
+        this.transport.onNotification(message.body);
+        return true;
+      case 'N':
+        return true;
+      default:
+        return false;
     }
   }
 
@@ -216,6 +246,47 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
       throw new Error('PostgresReplicationStream is closed');
     }
   }
+}
+
+function readRowDescriptionColumnCount(body: Buffer): number {
+  const reader = new BufferReader(body);
+  const count = reader.readInt16();
+  if (count < 0) {
+    throw new PostgresProtocolError('Invalid RowDescription column count while ending replication');
+  }
+  for (let index = 0; index < count; index += 1) {
+    reader.readCString();
+    reader.readUInt32();
+    reader.readInt16();
+    reader.readUInt32();
+    reader.readInt16();
+    reader.readInt32();
+    const format = reader.readInt16();
+    if (format !== 0 && format !== 1) {
+      throw new PostgresProtocolError('Invalid RowDescription format code while ending replication');
+    }
+  }
+  reader.assertDone();
+  return count;
+}
+
+function validateDataRow(body: Buffer, columnCount: number): void {
+  const reader = new BufferReader(body);
+  const count = reader.readInt16();
+  if (count !== columnCount) {
+    throw new PostgresProtocolError('DataRow column count does not match RowDescription while ending replication');
+  }
+  for (let index = 0; index < count; index += 1) {
+    const length = reader.readInt32();
+    if (length === -1) {
+      continue;
+    }
+    if (length < 0) {
+      throw new PostgresProtocolError('Invalid DataRow field length while ending replication');
+    }
+    reader.readBytes(length);
+  }
+  reader.assertDone();
 }
 
 export function decodeReplicationCopyData(body: Buffer): ReplicationMessage {

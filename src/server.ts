@@ -1,10 +1,10 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
-import { isAbsolute, join } from 'node:path';
 import { createSecureContext, type SecureContext } from 'node:tls';
 import { debuglog } from 'node:util';
 import { PostgresConnection } from './connection.js';
-import { createScramVerifier } from './scram.js';
+import { postgresSocketPath } from './protocol/socket-path.js';
+import { validateProtocolOptions } from './protocol/validation.js';
 import type { PostgresProtocolServerOptions, ScramVerifier, SessionContext } from './types.js';
 
 const serverDebug = debuglog('postgres-protocol:server');
@@ -20,14 +20,16 @@ export class PostgresProtocolServer {
   private readonly sockets = new Set<Socket>();
   private readonly sessions = new Map<number, ActiveSession>();
   private readonly secureContext: SecureContext | undefined;
-  private readonly fakeVerifier: ScramVerifier;
+  private readonly fakeVerifierSecret: Buffer;
+  private readonly maxConnections: number;
   private closed = false;
   private listenPromise: Promise<AddressInfo | string | null> | undefined;
 
   constructor(private readonly options: PostgresProtocolServerOptions) {
     validateOptions(options);
     this.secureContext = options.tls === undefined ? undefined : createSecureContext(options.tls);
-    this.fakeVerifier = createScramVerifier(randomBytes(32).toString('base64'));
+    this.fakeVerifierSecret = randomBytes(32);
+    this.maxConnections = options.maxConnections ?? 100;
     this.server = createServer((socket) => this.accept(socket));
   }
 
@@ -89,10 +91,14 @@ export class PostgresProtocolServer {
   }
 
   private accept(socket: Socket): void {
+    if (this.maxConnections !== 0 && this.sockets.size >= this.maxConnections) {
+      socket.destroy();
+      return;
+    }
     this.sockets.add(socket);
     socket.once('close', () => this.sockets.delete(socket));
     const connection = new PostgresConnection(socket, this.options, this.secureContext, {
-      fakeVerifier: this.fakeVerifier,
+      fakeVerifier: (username) => createFakeVerifier(this.fakeVerifierSecret, username),
       registerSession: (context, cancel) => this.registerSession(context, cancel),
       unregisterSession: (context) => this.unregisterSession(context),
       reportError: (error, context) => this.reportError(error, context),
@@ -142,35 +148,33 @@ export function createPostgresProtocolServer(options: PostgresProtocolServerOpti
 }
 
 function validateOptions(options: PostgresProtocolServerOptions): void {
-  if (options.socketPath !== undefined && !isValidSocketPath(options.socketPath)) {
-    throw new TypeError('Server socketPath must be non-empty and contain no embedded zero byte');
-  }
+  validateProtocolOptions(options, 'Server');
   if (options.socketPath !== undefined && (options.host !== undefined || options.port !== undefined)) {
     throw new TypeError('socketPath cannot be combined with host or port');
-  }
-  if (options.host !== undefined && (options.host.length === 0 || options.host.includes('\0'))) {
-    throw new TypeError('Server host must be non-empty and contain no zero byte');
-  }
-  if (options.protocolVersion !== undefined && options.protocolVersion !== '3.0' && options.protocolVersion !== '3.2') {
-    throw new TypeError('protocolVersion must be "3.0" or "3.2"');
   }
   if (options.requireTls === true && options.tls === undefined) {
     throw new TypeError('TLS is required when requireTls is enabled');
   }
-  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 0 || options.port > 65535)) {
-    throw new RangeError('Server port must be between 0 and 65535');
+  if (options.maxConnections !== undefined && (!Number.isSafeInteger(options.maxConnections) || options.maxConnections < 0)) {
+    throw new RangeError('maxConnections must be a non-negative safe integer');
   }
-  if (options.maxMessageBytes !== undefined && (!Number.isSafeInteger(options.maxMessageBytes) || options.maxMessageBytes < 8 || options.maxMessageBytes > 0x7fff_ffff)) {
-    throw new RangeError('maxMessageBytes must be between 8 and 2147483647');
+  if (options.authenticationTimeoutMs !== undefined && (!Number.isFinite(options.authenticationTimeoutMs) || options.authenticationTimeoutMs < 0 || options.authenticationTimeoutMs > 0x7fffffff)) {
+    throw new RangeError('authenticationTimeoutMs must be between 0 and 2147483647 milliseconds');
   }
-  if (options.maxBufferedBytes !== undefined && (!Number.isSafeInteger(options.maxBufferedBytes) || options.maxBufferedBytes < 8)) {
-    throw new RangeError('maxBufferedBytes must be an integer of at least 8');
-  }
-  const maxMessageBytes = options.maxMessageBytes ?? 64 * 1024 * 1024;
-  const maxBufferedBytes = options.maxBufferedBytes ?? Math.max(maxMessageBytes + 64 * 1024, 1024 * 1024);
-  if (maxBufferedBytes < maxMessageBytes) {
-    throw new RangeError('maxBufferedBytes must be at least maxMessageBytes');
-  }
+}
+
+function createFakeVerifier(secret: Buffer, username: string): ScramVerifier {
+  const derive = (purpose: string): Buffer => createHmac('sha256', secret)
+    .update(purpose)
+    .update('\0')
+    .update(username)
+    .digest();
+  return {
+    salt: derive('salt').subarray(0, 16),
+    iterations: 4096,
+    storedKey: derive('stored-key'),
+    serverKey: derive('server-key'),
+  };
 }
 
 function getListenOptions(options: PostgresProtocolServerOptions): { path: string } | { port: number; host: string } {
@@ -181,17 +185,4 @@ function getListenOptions(options: PostgresProtocolServerOptions): { path: strin
   const port = options.port ?? 5432;
   const path = postgresSocketPath(host, port);
   return path === undefined ? { port, host } : { path };
-}
-
-function postgresSocketPath(host: string, port: number): string | undefined {
-  const fileName = '.s.PGSQL.' + String(port);
-  if (host.startsWith('@')) {
-    const directory = host.slice(1) || '/';
-    return '\0' + join(directory, fileName);
-  }
-  return isAbsolute(host) ? join(host, fileName) : undefined;
-}
-
-function isValidSocketPath(path: string): boolean {
-  return path.length > 1 && (!path.includes('\0') || (path.startsWith('\0') && path.indexOf('\0', 1) === -1));
 }

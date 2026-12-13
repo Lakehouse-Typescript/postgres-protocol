@@ -100,11 +100,8 @@ export class PostgresProtocolPoolConnection {
 
   release(error?: unknown): void {
     this.assertOpen();
-    if (this.activeQueries !== 0) {
-      throw new Error('Cannot release a pooled connection while a query is active');
-    }
     this.released = true;
-    this.releaseClient(error !== undefined);
+    this.releaseClient(error !== undefined || this.activeQueries !== 0);
   }
 
   private assertOpen(): void {

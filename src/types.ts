@@ -109,6 +109,8 @@ export interface PostgresProtocolServerOptions {
   readonly requireTls?: boolean;
   readonly maxMessageBytes?: number;
   readonly maxBufferedBytes?: number;
+  readonly maxConnections?: number;
+  readonly authenticationTimeoutMs?: number;
   readonly serverVersion?: string;
   readonly parameterStatus?: Readonly<Record<string, string>>;
   readonly onConnect?: (context: SessionContext) => void | Promise<void>;

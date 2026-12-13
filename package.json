@@ -1,7 +1,7 @@
 {
   "name": "postgres-protocol",
-  "version": "0.1.0",
-  "description": "PostgreSQL protocol clients, servers, connection pools, and replication for Node.js.",
+  "version": "0.2.0",
+  "description": "PostgreSQL wire protocol clients, servers, connection pools, COPY, and replication for Node.js.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/postgres-protocol.git"
@@ -18,6 +18,12 @@
     "client",
     "server",
     "replication",
+    "postgresql-client",
+    "postgresql-server",
+    "connection-pool",
+    "copy",
+    "pgoutput",
+    "logical-replication",
     "typescript",
     "nodejs"
   ],
@@ -28,6 +34,8 @@
   },
   "files": [
     "dist/",
+    "docs/",
+    "CHANGELOG.md",
     "README.md",
     "LICENSE"
   ],
@@ -76,10 +84,14 @@
   "scripts": {
     "prepack": "npm run build",
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test"
   },
   "devDependencies": {
     "@types/node": "^22.20.0",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@mongodb-js/saslprep": "^1.6.5"
   }
 }

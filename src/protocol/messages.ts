@@ -83,7 +83,7 @@ export function expandFormats(formats: readonly WireFormat[], count: number): Wi
     return Array.from({ length: count }, () => formats[0] ?? 0);
   }
   if (formats.length !== count) {
-    throw new PostgresError('Format code count does not match the number of values', { code: '08P01', severity: 'FATAL' });
+    throw new PostgresError('Format code count does not match the number of values', { code: '08P01' });
   }
   return [...formats];
 }
@@ -108,33 +108,81 @@ export function encodeRowDescription(columns: readonly ResultColumn[], formats: 
 }
 
 export function encodeDataRow(row: QueryRow, columnCount: number, formats: readonly WireFormat[]): Buffer {
+  const messageLength = dataRowMessageLength(row, columnCount, formats);
+  const message = Buffer.allocUnsafe(messageLength);
+  encodeDataRowInto(message, 0, row, columnCount, formats, messageLength);
+  return message;
+}
+
+export function dataRowMessageLength(row: QueryRow, columnCount: number, formats: readonly WireFormat[]): number {
   if (row.length !== columnCount) {
     throw new PostgresError('Query row does not match its result description');
   }
-  const expanded = expandFormats(formats, columnCount);
+  if (formats.length !== 0 && formats.length !== 1 && formats.length !== columnCount) {
+    expandFormats(formats, columnCount);
+  }
   if (row.length > 0x7fff) {
     throw new PostgresError('Too many values in a result row', { code: '54000' });
   }
-  const writer = new BufferWriter().writeInt16(row.length);
-  row.forEach((value, index) => {
-    if (value === null) {
-      writer.writeInt32(-1);
-      return;
+  let messageLength = 7;
+  for (let index = 0; index < row.length; index += 1) {
+    const value = row[index];
+    if (value === undefined) {
+      throw new PostgresError('Query row contains an undefined value');
     }
-    const bytes = encodeValue(value, expanded[index] ?? 0);
-    writer.writeInt32(bytes.length).writeBytes(bytes);
-  });
-  return encodeBackendMessage('D', writer.toBuffer());
+    if (value === null) {
+      messageLength += 4;
+      continue;
+    }
+    const field = encodedField(value, formatAt(formats, index));
+    messageLength += 4 + encodedFieldLength(field);
+  }
+  return messageLength;
+}
+
+export function encodeDataRowInto(
+  target: Buffer,
+  offset: number,
+  row: QueryRow,
+  columnCount: number,
+  formats: readonly WireFormat[],
+  messageLength = dataRowMessageLength(row, columnCount, formats),
+): number {
+  if (!Number.isSafeInteger(offset) || offset < 0 || target.length - offset < messageLength) {
+    throw new RangeError('DataRow target buffer is too small');
+  }
+  target.writeUInt8('D'.charCodeAt(0), offset);
+  target.writeInt32BE(messageLength - 1, offset + 1);
+  target.writeInt16BE(row.length, offset + 5);
+  let cursor = offset + 7;
+  for (let index = 0; index < row.length; index += 1) {
+    const value = row[index];
+    if (value === undefined) {
+      throw new PostgresError('Query row contains an undefined value');
+    }
+    if (value === null) {
+      target.writeInt32BE(-1, cursor);
+      cursor += 4;
+      continue;
+    }
+    const field = encodedField(value, formatAt(formats, index));
+    const length = encodedFieldLength(field);
+    target.writeInt32BE(length, cursor);
+    cursor += 4;
+    cursor += writeEncodedField(target, cursor, field);
+  }
+  return messageLength;
 }
 
 export function encodeReadyForQuery(status: 'I' | 'T' | 'E'): Buffer {
   return encodeBackendMessage('Z', Buffer.from(status));
 }
 
-function encodeValue(value: QueryValue, format: WireFormat): Buffer {
-  if (value === null) {
-    throw new PostgresError('Null values must be encoded without field bytes');
-  }
+function formatAt(formats: readonly WireFormat[], index: number): WireFormat {
+  return formats.length === 1 ? formats[0] ?? 0 : formats[index] ?? 0;
+}
+
+function encodedField(value: Exclude<QueryValue, null>, format: WireFormat): string | Buffer {
   if (Buffer.isBuffer(value)) {
     return value;
   }
@@ -142,7 +190,7 @@ function encodeValue(value: QueryValue, format: WireFormat): Buffer {
     if (format === 1) {
       throw new PostgresError('Binary result format requires binary field values', { code: '0A000' });
     }
-    return Buffer.from(value, 'utf8');
+    return value;
   }
   if (format === 1) {
     if (value.binary === undefined) {
@@ -150,5 +198,17 @@ function encodeValue(value: QueryValue, format: WireFormat): Buffer {
     }
     return value.binary;
   }
-  return typeof value.text === 'string' ? Buffer.from(value.text, 'utf8') : value.text;
+  return value.text;
+}
+
+function encodedFieldLength(value: string | Buffer): number {
+  return typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : value.length;
+}
+
+function writeEncodedField(message: Buffer, offset: number, value: string | Buffer): number {
+  if (typeof value === 'string') {
+    return message.write(value, offset, 'utf8');
+  }
+  value.copy(message, offset);
+  return value.length;
 }

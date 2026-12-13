@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createConnection, isIP, type Socket } from 'node:net';
-import { isAbsolute, join } from 'node:path';
 import { connect as connectTls } from 'node:tls';
 import type { Duplex } from 'node:stream';
 import { PostgresError, PostgresProtocolError } from './errors.js';
@@ -9,6 +8,9 @@ import { ScramClientExchange } from './scram.js';
 import { BufferReader, BufferWriter, encodeBackendMessage } from './protocol/codec.js';
 import { decodeErrorResponse } from './protocol/messages.js';
 import { SocketReader } from './protocol/socket-reader.js';
+import { isSocketDirectory, postgresSocketPath } from './protocol/socket-path.js';
+import { writeStream } from './protocol/socket-writer.js';
+import { validateProtocolOptions } from './protocol/validation.js';
 import { PgOutputReplicationStream } from './output/pgoutput-stream.js';
 import { buildStartLogicalReplicationCommand, buildStartPhysicalReplicationCommand } from './replication/commands.js';
 import { PostgresReplicationStream, type ReplicationTransport } from './replication/stream.js';
@@ -58,11 +60,83 @@ interface ClientCancelKey {
   readonly secretKey: Buffer;
 }
 
+interface QueuedBackendMessage {
+  readonly message: BackendMessage;
+  readonly size: number;
+}
+
+interface BackendMessageWaiter {
+  readonly resolve: (message: BackendMessage) => void;
+  readonly reject: (error: Error) => void;
+}
+
+class BackendMessageQueue {
+  private readonly messages: QueuedBackendMessage[] = [];
+  private readonly readers: BackendMessageWaiter[] = [];
+  private readonly capacityWaiters: (() => void)[] = [];
+  private bufferedBytes = 0;
+  private failure: Error | undefined;
+
+  constructor(private readonly maxBufferedBytes: number) {}
+
+  async push(message: BackendMessage): Promise<void> {
+    const size = message.body.length + 5;
+    for (;;) {
+      if (this.failure !== undefined) {
+        throw this.failure;
+      }
+      const reader = this.readers.shift();
+      if (reader !== undefined) {
+        reader.resolve(message);
+        return;
+      }
+      if (this.messages.length === 0 || this.bufferedBytes + size <= this.maxBufferedBytes) {
+        this.messages.push({ message, size });
+        this.bufferedBytes += size;
+        return;
+      }
+      await new Promise<void>((resolve) => this.capacityWaiters.push(resolve));
+    }
+  }
+
+  read(): Promise<BackendMessage> {
+    const queued = this.messages.shift();
+    if (queued !== undefined) {
+      this.bufferedBytes -= queued.size;
+      for (const wake of this.capacityWaiters.splice(0)) {
+        wake();
+      }
+      return Promise.resolve(queued.message);
+    }
+    if (this.failure !== undefined) {
+      return Promise.reject(this.failure);
+    }
+    return new Promise<BackendMessage>((resolve, reject) => this.readers.push({ resolve, reject }));
+  }
+
+  close(error: Error, discardQueued = false): void {
+    this.failure ??= error;
+    if (discardQueued) {
+      this.messages.length = 0;
+      this.bufferedBytes = 0;
+    }
+    if (this.messages.length === 0) {
+      for (const reader of this.readers.splice(0)) {
+        reader.reject(this.failure);
+      }
+    }
+    for (const wake of this.capacityWaiters.splice(0)) {
+      wake();
+    }
+  }
+}
+
 export class PostgresProtocolClient {
   private stream: Duplex;
   private reader: SocketReader;
   private readonly maxMessageBytes: number;
   private readonly maxBufferedBytes: number;
+  private readonly backendMessages: BackendMessageQueue;
   private readonly serverParameters = new Map<string, string>();
   private transactionStatus: TransactionStatus = 'I';
   private cancelKey: ClientCancelKey | undefined;
@@ -76,6 +150,7 @@ export class PostgresProtocolClient {
   private preparedStatementCounter = 0;
   private queryQueue: Promise<void> = Promise.resolve();
   private closePromise: Promise<void> | undefined;
+  private backendMessagePumpStarted = false;
 
   private constructor(
     private readonly socket: Socket,
@@ -84,6 +159,7 @@ export class PostgresProtocolClient {
     this.stream = socket;
     this.maxMessageBytes = options.maxMessageBytes ?? 64 * 1024 * 1024;
     this.maxBufferedBytes = options.maxBufferedBytes ?? Math.max(this.maxMessageBytes + 64 * 1024, 1024 * 1024);
+    this.backendMessages = new BackendMessageQueue(this.maxBufferedBytes);
     this.reader = new SocketReader(socket, this.maxBufferedBytes);
     socket.once('close', () => {
       if (this.destroyed) {
@@ -93,6 +169,7 @@ export class PostgresProtocolClient {
       this.closing = true;
       this.connected = false;
       this.replicationActive = false;
+      this.backendMessages.close(new PostgresError('PostgreSQL server closed the connection', { code: '08003' }));
       this.reader.detach();
     });
   }
@@ -248,7 +325,6 @@ export class PostgresProtocolClient {
       const results: MutableQuerySummary[] = [];
       let current: MutableQuerySummary | undefined;
       let queryError: PostgresError | undefined;
-      let callbackFailure: { readonly cause: unknown } | undefined;
       let readyForQueryReceived = false;
       try {
         for (;;) {
@@ -266,9 +342,6 @@ export class PostgresProtocolClient {
                 throw new PostgresProtocolError('Received DataRow without a RowDescription');
               }
               const row = Object.freeze(readDataRow(message.body, current.columns));
-              if (callbackFailure !== undefined) {
-                break;
-              }
               try {
                 await onRow(Object.freeze({
                   resultIndex: results.length - 1,
@@ -276,13 +349,8 @@ export class PostgresProtocolClient {
                   row,
                 }));
               } catch (cause) {
-                callbackFailure = { cause };
-                try {
-                  await this.cancel();
-                } catch {
-                  this.destroy();
-                  throw cause;
-                }
+                this.destroy();
+                throw cause;
               }
               break;
             }
@@ -314,9 +382,6 @@ export class PostgresProtocolClient {
               if (queryError?.severity === 'FATAL') {
                 this.destroy();
               }
-              if (callbackFailure !== undefined) {
-                throw callbackFailure.cause;
-              }
               if (queryError !== undefined) {
                 throw queryError;
               }
@@ -324,17 +389,6 @@ export class PostgresProtocolClient {
                 ...result,
                 columns: result.columns,
               }));
-            case 'S':
-              this.readParameterStatus(message.body);
-              break;
-            case 'K':
-              this.readBackendKey(message.body);
-              break;
-            case 'N':
-              break;
-            case 'A':
-              this.readNotification(message.body);
-              break;
             case '1':
             case '2':
             case '3':
@@ -405,19 +459,8 @@ export class PostgresProtocolClient {
             case 'E':
               queryError ??= decodeErrorResponse(message.body);
               break;
-            case 'S':
-              this.readParameterStatus(message.body);
-              break;
-            case 'K':
-              this.readBackendKey(message.body);
-              break;
-            case 'N':
-              break;
             case 'I':
               assertEmpty(message.body);
-              break;
-            case 'A':
-              this.readNotification(message.body);
               break;
             case 'Z':
               this.readReadyStatus(message.body);
@@ -462,7 +505,6 @@ export class PostgresProtocolClient {
       let copyDoneReceived = false;
       let commandTag: string | undefined;
       let queryError: PostgresError | undefined;
-      let sinkFailure: { readonly cause: unknown } | undefined;
       const queryMessage = encodeBackendMessage('Q', new BufferWriter().writeCString(query).toBuffer());
       try {
         await this.send(queryMessage);
@@ -479,13 +521,11 @@ export class PostgresProtocolClient {
               if (copyResponse === undefined || copyDoneReceived) {
                 throw new PostgresProtocolError('Received CopyData outside the COPY OUT data stream');
               }
-              if (sinkFailure === undefined) {
-                try {
-                  await onData(message.body);
-                } catch (cause) {
-                  sinkFailure = { cause };
-                  await this.cancel().catch(() => undefined);
-                }
+              try {
+                await onData(message.body);
+              } catch (cause) {
+                this.destroy();
+                throw cause;
               }
               break;
             case 'c':
@@ -501,28 +541,14 @@ export class PostgresProtocolClient {
             case 'E':
               queryError ??= decodeErrorResponse(message.body);
               break;
-            case 'S':
-              this.readParameterStatus(message.body);
-              break;
-            case 'K':
-              this.readBackendKey(message.body);
-              break;
-            case 'N':
-              break;
             case 'I':
               assertEmpty(message.body);
-              break;
-            case 'A':
-              this.readNotification(message.body);
               break;
             case 'Z':
               this.readReadyStatus(message.body);
               readyForQueryReceived = true;
               if (queryError?.severity === 'FATAL') {
                 this.destroy();
-              }
-              if (sinkFailure !== undefined) {
-                throw sinkFailure.cause;
               }
               if (queryError !== undefined) {
                 throw queryError;
@@ -619,6 +645,7 @@ export class PostgresProtocolClient {
       if (this.stream !== this.socket) {
         this.socket.once('error', () => undefined);
       }
+      this.backendMessages.close(new PostgresError('PostgreSQL client is closing', { code: '08003' }), true);
       this.reader.detach();
       this.stream.end();
     });
@@ -631,9 +658,19 @@ export class PostgresProtocolClient {
     if (this.destroyed) {
       return;
     }
+    this.disconnect(new PostgresError('PostgreSQL connection was destroyed', { code: '08003' }), false);
+  }
+
+  private disconnect(error: Error, preserveQueuedMessages: boolean): void {
+    if (this.destroyed) {
+      this.backendMessages.close(error, !preserveQueuedMessages);
+      return;
+    }
     this.destroyed = true;
     this.closing = true;
+    this.connected = false;
     this.replicationActive = false;
+    this.backendMessages.close(error, !preserveQueuedMessages);
     this.stream.once('error', () => undefined);
     if (this.stream !== this.socket) {
       this.socket.once('error', () => undefined);
@@ -650,7 +687,7 @@ export class PostgresProtocolClient {
     await this.sendStartupMessage();
     let authenticationComplete = false;
     for (;;) {
-      const message = await this.readBackendMessage();
+      const message = await this.readBackendMessageFromSocket();
       switch (message.type) {
         case 'R':
           authenticationComplete = await this.handleAuthentication(message.body) || authenticationComplete;
@@ -674,6 +711,7 @@ export class PostgresProtocolClient {
             throw new PostgresProtocolError('Server became ready before authentication completed');
           }
           this.connected = true;
+          this.startBackendMessagePump();
           return;
         default:
           throw new PostgresProtocolError('Unexpected server message during startup: ' + message.type);
@@ -909,6 +947,7 @@ export class PostgresProtocolClient {
     const execute = new BufferWriter().writeCString('').writeInt32(0).toBuffer();
     await this.send(encodeBackendMessage('P', parse));
     await this.send(bind);
+    await this.send(encodeBackendMessage('D', new BufferWriter().writeBytes(Buffer.from('P')).writeCString('').toBuffer()));
     await this.send(encodeBackendMessage('E', execute));
     await this.send(encodeBackendMessage('S'));
   }
@@ -942,15 +981,6 @@ export class PostgresProtocolClient {
                 this.destroy();
               }
               throw commandError ?? new PostgresError('Server ended the replication command without starting a stream', { code: '08006' });
-            case 'S':
-              this.readParameterStatus(message.body);
-              break;
-            case 'K':
-              this.readBackendKey(message.body);
-              break;
-            case 'A':
-              this.readNotification(message.body);
-              break;
             case 'N':
             case 'T':
             case 'D':
@@ -1038,17 +1068,6 @@ export class PostgresProtocolClient {
             throw queryError;
           }
           return results;
-        case 'S':
-          this.readParameterStatus(message.body);
-          break;
-        case 'K':
-          this.readBackendKey(message.body);
-          break;
-        case 'N':
-          break;
-        case 'A':
-          this.readNotification(message.body);
-          break;
         case '1':
         case '2':
         case '3':
@@ -1075,6 +1094,7 @@ export class PostgresProtocolClient {
       throw new PostgresError('PostgreSQL client is not connected', { code: '08003' });
     }
     const bindMessage = encodeBindMessage(name, parameters);
+    const describeMessage = encodeBackendMessage('D', new BufferWriter().writeBytes(Buffer.from('P')).writeCString('').toBuffer());
     const executeMessage = encodeBackendMessage('E', new BufferWriter().writeCString('').writeInt32(0).toBuffer());
     const syncMessage = encodeBackendMessage('S');
     return this.enqueue(async () => {
@@ -1085,6 +1105,7 @@ export class PostgresProtocolClient {
         throw new PostgresError('A replication stream is active on this connection', { code: '55000' });
       }
       await this.send(bindMessage);
+      await this.send(describeMessage);
       await this.send(executeMessage);
       await this.send(syncMessage);
       try {
@@ -1138,17 +1159,6 @@ export class PostgresProtocolClient {
           case 'E':
             queryError ??= decodeErrorResponse(message.body);
             break;
-          case 'S':
-            this.readParameterStatus(message.body);
-            break;
-          case 'K':
-            this.readBackendKey(message.body);
-            break;
-          case 'N':
-            break;
-          case 'A':
-            this.readNotification(message.body);
-            break;
           case 'Z':
             this.readReadyStatus(message.body);
             readyForQueryReceived = true;
@@ -1193,17 +1203,6 @@ export class PostgresProtocolClient {
           case 'E':
             queryError ??= decodeErrorResponse(message.body);
             break;
-          case 'S':
-            this.readParameterStatus(message.body);
-            break;
-          case 'K':
-            this.readBackendKey(message.body);
-            break;
-          case 'N':
-            break;
-          case 'A':
-            this.readNotification(message.body);
-            break;
           case 'Z':
             this.readReadyStatus(message.body);
             readyForQueryReceived = true;
@@ -1241,7 +1240,50 @@ export class PostgresProtocolClient {
     this.transactionStatus = status;
   }
 
-  private async readBackendMessage(): Promise<BackendMessage> {
+  private readBackendMessage(): Promise<BackendMessage> {
+    return this.backendMessages.read();
+  }
+
+  private startBackendMessagePump(): void {
+    if (this.backendMessagePumpStarted) {
+      return;
+    }
+    this.backendMessagePumpStarted = true;
+    void this.pumpBackendMessages();
+  }
+
+  private async pumpBackendMessages(): Promise<void> {
+    try {
+      while (!this.destroyed && !this.closing) {
+        const message = await this.readBackendMessageFromSocket();
+        switch (message.type) {
+          case 'A':
+            this.readNotification(message.body);
+            break;
+          case 'S':
+            this.readParameterStatus(message.body);
+            break;
+          case 'K':
+            this.readBackendKey(message.body);
+            break;
+          case 'N':
+            break;
+          default:
+            await this.backendMessages.push(message);
+            break;
+        }
+      }
+    } catch (cause) {
+      const error = cause instanceof Error ? cause : new Error(String(cause));
+      if (!this.destroyed && !this.closing) {
+        this.disconnect(error, true);
+      }
+    } finally {
+      this.backendMessages.close(new PostgresError('PostgreSQL connection is closed', { code: '08003' }));
+    }
+  }
+
+  private async readBackendMessageFromSocket(): Promise<BackendMessage> {
     const header = await this.reader.readExactly(5);
     const type = header.toString('ascii', 0, 1);
     const length = header.readUInt32BE(1);
@@ -1339,37 +1381,15 @@ function requestedProtocolMinor(version: PostgresProtocolClientOptions['protocol
 }
 
 function validateOptions(options: PostgresProtocolClientOptions): void {
-  if (options.protocolVersion !== undefined && options.protocolVersion !== '3.0' && options.protocolVersion !== '3.2') {
-    throw new TypeError('protocolVersion must be "3.0" or "3.2"');
-  }
+  validateProtocolOptions(options, 'PostgreSQL');
   if (options.user.length === 0 || options.user.includes('\0')) {
     throw new TypeError('A non-empty PostgreSQL user name is required');
   }
   if (options.password?.includes('\0') === true) {
     throw new TypeError('PostgreSQL passwords cannot contain a zero byte');
   }
-  if (options.host !== undefined && (options.host.length === 0 || options.host.includes('\0'))) {
-    throw new TypeError('PostgreSQL host must be non-empty and contain no zero byte');
-  }
-  if (options.socketPath !== undefined && !isValidSocketPath(options.socketPath)) {
-    throw new TypeError('PostgreSQL socketPath must be non-empty and contain no embedded zero byte');
-  }
-  if (options.port !== undefined && (!Number.isInteger(options.port) || options.port < 0 || options.port > 65535)) {
-    throw new RangeError('PostgreSQL port must be between 0 and 65535');
-  }
   if (options.connectionTimeoutMs !== undefined && (!Number.isFinite(options.connectionTimeoutMs) || options.connectionTimeoutMs < 0 || options.connectionTimeoutMs > 0x7fffffff)) {
     throw new RangeError('connectionTimeoutMs must be between 0 and 2147483647 milliseconds');
-  }
-  if (options.maxMessageBytes !== undefined && (!Number.isSafeInteger(options.maxMessageBytes) || options.maxMessageBytes < 8 || options.maxMessageBytes > 0x7fffffff)) {
-    throw new RangeError('maxMessageBytes must be between 8 and 2147483647');
-  }
-  if (options.maxBufferedBytes !== undefined && (!Number.isSafeInteger(options.maxBufferedBytes) || options.maxBufferedBytes < 8)) {
-    throw new RangeError('maxBufferedBytes must be an integer of at least 8');
-  }
-  const maxMessageBytes = options.maxMessageBytes ?? 64 * 1024 * 1024;
-  const maxBufferedBytes = options.maxBufferedBytes ?? Math.max(maxMessageBytes + 64 * 1024, 1024 * 1024);
-  if (maxBufferedBytes < maxMessageBytes) {
-    throw new RangeError('maxBufferedBytes must be at least maxMessageBytes');
   }
   for (const [name, value] of Object.entries(options.startupParameters ?? {})) {
     if (name.length === 0 || name.includes('\0') || value.includes('\0')) {
@@ -1388,23 +1408,6 @@ function createClientSocket(options: PostgresProtocolClientOptions): Socket {
   return socketPath === undefined
     ? createConnection({ host, port })
     : createConnection({ path: socketPath });
-}
-
-function postgresSocketPath(host: string, port: number): string | undefined {
-  const fileName = '.s.PGSQL.' + String(port);
-  if (host.startsWith('@')) {
-    const directory = host.slice(1) || '/';
-    return '\0' + join(directory, fileName);
-  }
-  return isAbsolute(host) ? join(host, fileName) : undefined;
-}
-
-function isSocketDirectory(host: string): boolean {
-  return host.startsWith('@') || isAbsolute(host);
-}
-
-function isValidSocketPath(path: string): boolean {
-  return path.length > 1 && (!path.includes('\0') || (path.startsWith('\0') && path.indexOf('\0', 1) === -1));
 }
 
 function encodeStartupCode(code: number): Buffer {
@@ -1652,20 +1655,4 @@ function validateCopyBothResponse(body: Buffer): void {
   if (overallFormat !== 0 || columnCount !== 0) {
     throw new PostgresProtocolError('Replication CopyBothResponse must use text format with no columns');
   }
-}
-
-function writeStream(stream: Duplex, data: Buffer): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    if (stream.destroyed) {
-      reject(new Error('Connection is closed'));
-      return;
-    }
-    stream.write(data, (error?: Error | null) => {
-      if (error != null) {
-        reject(error);
-      } else {
-        resolve();
-      }
-    });
-  });
 }

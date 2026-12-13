@@ -1,19 +1,9 @@
 import { createHash, createHmac, pbkdf2, pbkdf2Sync, randomBytes, timingSafeEqual } from 'node:crypto';
+import saslprep from '@mongodb-js/saslprep';
 import { PostgresError } from './errors.js';
 import type { ScramVerifier } from './types.js';
 
 const encoder = new TextEncoder();
-const randAlRanges: readonly (readonly [number, number])[] = [
-  [0x05be, 0x05be], [0x05c0, 0x05c0], [0x05c3, 0x05c3], [0x05d0, 0x05ea],
-  [0x05f0, 0x05f4], [0x061b, 0x061b], [0x061f, 0x061f], [0x0621, 0x063a],
-  [0x0640, 0x064a], [0x066d, 0x066f], [0x0671, 0x06d5], [0x06dd, 0x06dd],
-  [0x06e5, 0x06e6], [0x06fa, 0x06fe], [0x0700, 0x070d], [0x0710, 0x0710],
-  [0x0712, 0x072c], [0x0780, 0x07a5], [0x07b1, 0x07b1], [0x200f, 0x200f],
-  [0xfb1d, 0xfb1d], [0xfb1f, 0xfb28], [0xfb2a, 0xfb36], [0xfb38, 0xfb3c],
-  [0xfb3e, 0xfb3e], [0xfb40, 0xfb41], [0xfb43, 0xfb44], [0xfb46, 0xfbb1],
-  [0xfbd3, 0xfd3d], [0xfd50, 0xfd8f], [0xfd92, 0xfdc7], [0xfdf0, 0xfdfc],
-  [0xfe70, 0xfe74], [0xfe76, 0xfefc],
-];
 
 export function createScramVerifier(
   password: string,
@@ -240,76 +230,16 @@ export function formatScramVerifier(value: ScramVerifier): string {
 }
 
 export function prepareScramPassword(password: string): string {
-  let mapped = '';
-  for (const character of password) {
-    const codePoint = character.codePointAt(0) ?? 0;
-    if (isMappedToNothing(codePoint)) {
-      continue;
-    }
-    mapped += isNonAsciiSpace(codePoint) ? ' ' : character;
+  try {
+    const prepared = saslprep(password);
+    return prepared.length === 0 ? password : prepared;
+  } catch {
+    return password;
   }
-  const prepared = mapped.normalize('NFKC');
-  return isSaslprepOutput(prepared) ? prepared : password;
 }
 
 function preparePassword(password: string): string {
   return prepareScramPassword(password);
-}
-
-function isMappedToNothing(codePoint: number): boolean {
-  return codePoint === 0x00ad
-    || codePoint === 0x034f
-    || codePoint === 0x1806
-    || (codePoint >= 0x180b && codePoint <= 0x180d)
-    || (codePoint >= 0x200b && codePoint <= 0x200d)
-    || codePoint === 0x2060
-    || (codePoint >= 0xfe00 && codePoint <= 0xfe0f)
-    || codePoint === 0xfeff;
-}
-
-function isNonAsciiSpace(codePoint: number): boolean {
-  return codePoint === 0x00a0
-    || codePoint === 0x1680
-    || (codePoint >= 0x2000 && codePoint <= 0x200b)
-    || codePoint === 0x202f
-    || codePoint === 0x205f
-    || codePoint === 0x3000;
-}
-
-function isSaslprepOutput(value: string): boolean {
-  const codePoints = Array.from(value, (character) => character.codePointAt(0) ?? 0);
-  for (const codePoint of codePoints) {
-    const character = String.fromCodePoint(codePoint);
-    if (/^[\p{Cc}\p{Co}\p{Cs}\p{Cn}]$/u.test(character)
-      || (codePoint >= 0xfdd0 && codePoint <= 0xfdef)
-      || (codePoint & 0xffff) === 0xfffe
-      || (codePoint & 0xffff) === 0xffff
-      || (codePoint >= 0xfff9 && codePoint <= 0xfffd)
-      || (codePoint >= 0x2ff0 && codePoint <= 0x2ffb)
-      || (codePoint >= 0x202a && codePoint <= 0x202e)
-      || (codePoint >= 0x206a && codePoint <= 0x206f)
-      || codePoint === 0x200e
-      || codePoint === 0x200f
-      || codePoint === 0xe0001
-      || (codePoint >= 0xe0020 && codePoint <= 0xe007f)) {
-      return false;
-    }
-  }
-  const hasRandAl = codePoints.some(isRandAl);
-  if (!hasRandAl) {
-    return true;
-  }
-  const first = codePoints[0];
-  const last = codePoints.at(-1);
-  return first !== undefined
-    && last !== undefined
-    && isRandAl(first)
-    && isRandAl(last)
-    && !codePoints.some((codePoint) => /\p{L}/u.test(String.fromCodePoint(codePoint)) && !isRandAl(codePoint));
-}
-
-function isRandAl(codePoint: number): boolean {
-  return randAlRanges.some(([start, end]) => codePoint >= start && codePoint <= end);
 }
 
 function parseAttributes(value: string): Map<string, string> {
