@@ -195,7 +195,7 @@ export class PostgresProtocolClient {
   }
 
   get isConnected(): boolean {
-    return this.connected && !this.closing && !this.destroyed && !this.socket.destroyed && !this.stream.destroyed;
+    return this.connected && !this.destroyed && !this.socket.destroyed && !this.stream.destroyed;
   }
 
   get isSecure(): boolean {
@@ -278,8 +278,7 @@ export class PostgresProtocolClient {
       if (this.replicationActive) {
         throw new PostgresError('A replication stream is active on this connection', { code: '55000' });
       }
-      await this.send(parseMessage);
-      await this.send(syncMessage);
+      await this.send(Buffer.concat([parseMessage, syncMessage]));
       await this.readPreparedStatementReady();
       return new PostgresPreparedStatement(
         name,
@@ -945,11 +944,13 @@ export class PostgresProtocolClient {
     const parse = parseWriter.toBuffer();
     const bind = encodeBindMessageFromBound('', boundParameters);
     const execute = new BufferWriter().writeCString('').writeInt32(0).toBuffer();
-    await this.send(encodeBackendMessage('P', parse));
-    await this.send(bind);
-    await this.send(encodeBackendMessage('D', new BufferWriter().writeBytes(Buffer.from('P')).writeCString('').toBuffer()));
-    await this.send(encodeBackendMessage('E', execute));
-    await this.send(encodeBackendMessage('S'));
+    await this.send(Buffer.concat([
+      encodeBackendMessage('P', parse),
+      bind,
+      encodeBackendMessage('D', new BufferWriter().writeBytes(Buffer.from('P')).writeCString('').toBuffer()),
+      encodeBackendMessage('E', execute),
+      encodeBackendMessage('S'),
+    ]));
   }
 
   private async startReplicationCommand(command: string): Promise<PostgresReplicationStream> {
@@ -1104,10 +1105,7 @@ export class PostgresProtocolClient {
       if (this.replicationActive) {
         throw new PostgresError('A replication stream is active on this connection', { code: '55000' });
       }
-      await this.send(bindMessage);
-      await this.send(describeMessage);
-      await this.send(executeMessage);
-      await this.send(syncMessage);
+      await this.send(Buffer.concat([bindMessage, describeMessage, executeMessage, syncMessage]));
       try {
         return await this.readQueryResults();
       } catch (cause) {
@@ -1135,8 +1133,7 @@ export class PostgresProtocolClient {
       if (this.replicationActive) {
         throw new PostgresError('A replication stream is active on this connection', { code: '55000' });
       }
-      await this.send(closeMessage);
-      await this.send(syncMessage);
+      await this.send(Buffer.concat([closeMessage, syncMessage]));
       await this.readCloseReady();
     });
   }
@@ -1254,7 +1251,7 @@ export class PostgresProtocolClient {
 
   private async pumpBackendMessages(): Promise<void> {
     try {
-      while (!this.destroyed && !this.closing) {
+      while (!this.destroyed) {
         const message = await this.readBackendMessageFromSocket();
         switch (message.type) {
           case 'A':
@@ -1267,7 +1264,17 @@ export class PostgresProtocolClient {
             this.readBackendKey(message.body);
             break;
           case 'N':
+            this.options.onNotice?.(decodeErrorResponse(message.body));
             break;
+          case 'E': {
+            const error = decodeErrorResponse(message.body);
+            await this.backendMessages.push(message);
+            if (error.severity === 'FATAL') {
+              this.disconnect(error, true);
+              return;
+            }
+            break;
+          }
           default:
             await this.backendMessages.push(message);
             break;
@@ -1275,7 +1282,7 @@ export class PostgresProtocolClient {
       }
     } catch (cause) {
       const error = cause instanceof Error ? cause : new Error(String(cause));
-      if (!this.destroyed && !this.closing) {
+      if (!this.destroyed) {
         this.disconnect(error, true);
       }
     } finally {

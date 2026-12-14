@@ -18,12 +18,14 @@ interface ActiveSession {
 export class PostgresProtocolServer {
   private readonly server: Server;
   private readonly sockets = new Set<Socket>();
+  private readonly connectionRuns = new Set<Promise<void>>();
   private readonly sessions = new Map<number, ActiveSession>();
   private readonly secureContext: SecureContext | undefined;
   private readonly fakeVerifierSecret: Buffer;
   private readonly maxConnections: number;
   private closed = false;
   private listenPromise: Promise<AddressInfo | string | null> | undefined;
+  private closePromise: Promise<void> | undefined;
 
   constructor(private readonly options: PostgresProtocolServerOptions) {
     validateOptions(options);
@@ -67,30 +69,48 @@ export class PostgresProtocolServer {
   }
 
   async close(): Promise<void> {
+    if (this.closePromise !== undefined) {
+      await this.closePromise;
+      return;
+    }
     if (this.closed) {
       return;
     }
     this.closed = true;
+    this.closePromise = this.closeServer();
+    await this.closePromise;
+  }
+
+  private async closeServer(): Promise<void> {
     await this.listenPromise?.catch(() => null);
+    let serverClosed: Promise<void> | undefined;
+    if (this.server.listening) {
+      serverClosed = new Promise<void>((resolve, reject) => {
+        this.server.close((error) => {
+          if (error !== undefined) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        });
+      });
+    }
     for (const socket of this.sockets) {
       socket.destroy();
     }
     this.sessions.clear();
-    if (!this.server.listening) {
-      return;
+    try {
+      await serverClosed;
+    } finally {
+      await Promise.allSettled(Array.from(this.connectionRuns));
     }
-    await new Promise<void>((resolve, reject) => {
-      this.server.close((error) => {
-        if (error !== undefined) {
-          reject(error);
-        } else {
-          resolve();
-        }
-      });
-    });
   }
 
   private accept(socket: Socket): void {
+    if (this.closed) {
+      socket.destroy();
+      return;
+    }
     if (this.maxConnections !== 0 && this.sockets.size >= this.maxConnections) {
       socket.destroy();
       return;
@@ -99,23 +119,24 @@ export class PostgresProtocolServer {
     socket.once('close', () => this.sockets.delete(socket));
     const connection = new PostgresConnection(socket, this.options, this.secureContext, {
       fakeVerifier: (username) => createFakeVerifier(this.fakeVerifierSecret, username),
-      registerSession: (context, cancel) => this.registerSession(context, cancel),
+      registerSession: (context, secretKeyBytes, cancel) => this.registerSession(context, secretKeyBytes, cancel),
       unregisterSession: (context) => this.unregisterSession(context),
       reportError: (error, context) => this.reportError(error, context),
       cancelRequest: (processId, secretKey) => this.cancelRequest(processId, secretKey),
     });
-    void connection.run().catch((cause: unknown) => {
+    let connectionRun: Promise<void>;
+    connectionRun = Promise.resolve().then(() => connection.run()).catch((cause: unknown) => {
       this.reportError(cause instanceof Error ? cause : new Error(String(cause)));
       socket.destroy();
-    });
+    }).finally(() => this.connectionRuns.delete(connectionRun));
+    this.connectionRuns.add(connectionRun);
   }
 
-  private registerSession(context: SessionContext, cancel: () => void): void {
+  private registerSession(context: SessionContext, secretKey: Buffer, cancel: () => void): void {
     if (this.sessions.has(context.processId)) {
       throw new Error('Generated PostgreSQL backend process ID is already active');
     }
-    const secretKeyBytes = Buffer.allocUnsafe(4);
-    secretKeyBytes.writeUInt32BE(context.secretKey);
+    const secretKeyBytes = Buffer.from(secretKey);
     this.sessions.set(context.processId, { secretKey: context.secretKey, secretKeyBytes, cancel });
   }
 

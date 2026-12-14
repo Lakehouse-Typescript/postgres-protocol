@@ -49,8 +49,8 @@ PGPASSWORD="$PG_PASSWORD" psql \
   "host=127.0.0.1 port=5433 user=demo dbname=demo"
 ~~~
 
-Call **await server.close()** during shutdown to stop accepting connections
-and close active sessions.
+Call **await server.close()** during shutdown to stop accepting connections,
+close active sessions, and wait for their **onClose** callbacks to finish.
 
 ## Handle queries
 
@@ -95,6 +95,13 @@ when the query returns rows, column metadata.
 Return the result columns from **describe** so the client receives a
 **RowDescription** before the first row. Include a PostgreSQL type OID for
 each result column; for example, OID 25 is **text**.
+
+The **describe** callback is optional. Simple queries run as usual without it.
+For an extended query, the server runs the bound query when the client asks to
+describe its portal, derives the row metadata from that result, and reuses the
+cached result when the client executes the portal. The **execute** callback may
+run even if the client later skips Execute. Provide **describe** to return row
+metadata while leaving execution until Execute.
 
 ## Authentication and TLS
 

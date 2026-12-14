@@ -49,15 +49,45 @@ export function decodeErrorResponse(body: Buffer): PostgresError {
   const code = fields.get('C') ?? 'XX000';
   const detail = fields.get('D');
   const hint = fields.get('H');
-  const positionText = fields.get('P');
-  const position = positionText === undefined ? undefined : Number(positionText);
+  const position = readIntegerField(fields, 'P');
+  const internalPosition = readIntegerField(fields, 'p');
+  const internalQuery = fields.get('q');
+  const where = fields.get('W');
+  const schema = fields.get('s');
+  const table = fields.get('t');
+  const column = fields.get('c');
+  const dataType = fields.get('d');
+  const constraint = fields.get('n');
+  const file = fields.get('F');
+  const line = readIntegerField(fields, 'L');
+  const routine = fields.get('R');
   return new PostgresError(message, {
     code,
     severity,
     ...(detail === undefined ? {} : { detail }),
     ...(hint === undefined ? {} : { hint }),
-    ...(position === undefined || !Number.isSafeInteger(position) ? {} : { position }),
+    ...(position === undefined ? {} : { position }),
+    ...(internalPosition === undefined ? {} : { internalPosition }),
+    ...(internalQuery === undefined ? {} : { internalQuery }),
+    ...(where === undefined ? {} : { where }),
+    ...(schema === undefined ? {} : { schema }),
+    ...(table === undefined ? {} : { table }),
+    ...(column === undefined ? {} : { column }),
+    ...(dataType === undefined ? {} : { dataType }),
+    ...(constraint === undefined ? {} : { constraint }),
+    ...(file === undefined ? {} : { file }),
+    ...(line === undefined ? {} : { line }),
+    ...(routine === undefined ? {} : { routine }),
   });
+}
+
+function readIntegerField(fields: ReadonlyMap<string, string>, name: string): number | undefined {
+  const value = fields.get(name);
+  if (value === undefined) {
+    return undefined;
+  }
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : undefined;
 }
 
 export function encodeParameterStatus(name: string, value: string): Buffer {

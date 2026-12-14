@@ -42,6 +42,9 @@ without TLS. For connections across a network, configure TLS on both sides.
 **connectionTimeoutMs** defaults to 10 seconds. Set it to 0 to wait without
 a connection timeout.
 
+Set **onNotice** to receive server notices as **PostgresError** objects,
+including the SQLSTATE code and any diagnostic fields supplied by PostgreSQL.
+
 ## Run queries
 
 ~~~ts
@@ -154,6 +157,13 @@ console.log(Buffer.concat(chunks).toString('utf8'));
 
 The client awaits each **copyTo()** callback before reading the next chunk.
 If a callback throws, the client closes the connection.
+
+## Close a connection
+
+Call **await client.close()** to finish work already accepted by the connection,
+then send PostgreSQL's Terminate message. New operations are rejected after
+closing begins. Call **client.destroy()** to close immediately and cancel active
+work.
 
 ## Use a connection pool
 

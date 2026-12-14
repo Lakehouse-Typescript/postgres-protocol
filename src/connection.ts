@@ -79,6 +79,25 @@ class OutputBatch {
     return this.appendEncodedRow(row, columnCount, formats, messageLength);
   }
 
+  appendMessage(message: Buffer): Promise<void> | undefined {
+    if (message.length > this.buffer.length) {
+      const flush = this.flush();
+      return flush === undefined ? this.send(message) : flush.then(() => this.send(message));
+    }
+    if (this.bufferedBytes + message.length > this.buffer.length) {
+      const flush = this.flush();
+      if (flush !== undefined) {
+        return flush.then(() => this.appendMessage(message));
+      }
+    }
+    message.copy(this.buffer, this.bufferedBytes);
+    this.bufferedBytes += message.length;
+    if (this.bufferedBytes === this.buffer.length) {
+      return this.flush();
+    }
+    return undefined;
+  }
+
   private appendEncodedRow(
     row: QueryRow,
     columnCount: number,
@@ -159,7 +178,7 @@ function writeSingleColumnHeader(target: Buffer, offset: number, messageLength: 
 
 interface ConnectionCallbacks {
   readonly fakeVerifier: (username: string) => ScramVerifier;
-  readonly registerSession: (context: SessionContext, cancel: () => void) => void;
+  readonly registerSession: (context: SessionContext, secretKeyBytes: Buffer, cancel: () => void) => void;
   readonly unregisterSession: (context: SessionContext) => void;
   readonly reportError: (error: Error, context?: SessionContext) => void;
   readonly cancelRequest: (processId: number, secretKey: Buffer) => void;
@@ -186,6 +205,7 @@ interface Portal {
   rows: AsyncIterator<QueryRow> | undefined;
   pendingRow: QueryRow | undefined;
   complete: boolean;
+  queryController: AbortController | undefined;
 }
 
 type StartupPacket = { readonly request: StartupRequest } | { readonly cancelled: true };
@@ -205,6 +225,7 @@ export class PostgresConnection {
   private gssEncRequested = false;
   private readonly maxMessageBytes: number;
   private readonly maxBufferedBytes: number;
+  private negotiatedProtocolMinor = 0;
 
   constructor(
     private readonly socket: Socket,
@@ -238,7 +259,7 @@ export class PostgresConnection {
         throw new PostgresError('This server session uses UTF8 client encoding', { code: '0A000', severity: 'FATAL' });
       }
       await this.negotiateProtocol(packet.request);
-      const keys = createBackendKeys();
+      const keys = createBackendKeys(this.negotiatedProtocolMinor);
       this.context = {
         user: packet.request.user,
         database: packet.request.database,
@@ -252,9 +273,9 @@ export class PostgresConnection {
       clearTimeout(authenticationTimer);
       await this.options.onConnect?.(this.context);
       await this.writeStartupStatus(packet.request);
-      this.callbacks.registerSession(this.context, () => this.activeQuery?.abort());
+      this.callbacks.registerSession(this.context, keys.secretKeyBytes, () => this.activeQuery?.abort());
       this.registered = true;
-      await this.send(encodeBackendMessage('K', new BufferWriter().writeUInt32(keys.processId).writeUInt32(keys.secretKey).toBuffer()));
+      await this.send(encodeBackendMessage('K', new BufferWriter().writeUInt32(keys.processId).writeBytes(keys.secretKeyBytes).toBuffer()));
       await this.sendReadyForQuery();
       await this.messageLoop();
     } catch (cause) {
@@ -378,6 +399,7 @@ export class PostgresConnection {
     const unsupportedOptions = Object.keys(request.parameters).filter((name) => name.startsWith('_pq_.'));
     const configuredMinor = this.options.protocolVersion === '3.0' ? 0 : 2;
     const selectedMinor = request.protocolMinor >= 2 && configuredMinor >= 2 ? 2 : 0;
+    this.negotiatedProtocolMinor = selectedMinor;
     if (request.protocolMinor === selectedMinor && unsupportedOptions.length === 0) {
       return;
     }
@@ -717,6 +739,7 @@ export class PostgresConnection {
       rows: undefined,
       pendingRow: undefined,
       complete: false,
+      queryController: undefined,
     };
     this.portals.set(portalName, portal);
     await this.send(encodeBackendMessage('2'));
@@ -780,29 +803,14 @@ export class PostgresConnection {
     try {
       await this.withQuerySignal(async (signal) => {
         if (portal.result === undefined) {
-          const output = await this.options.execute({
-            input: { mode: 'extended', query: portal.statement.query, parameters: portal.parameters },
-            context: this.requireContext(),
-            signal,
-          });
-          const results = Array.isArray(output) ? output as readonly QueryResult[] : [output as QueryResult];
-          if (results.length !== 1) {
-            throw new PostgresError('An extended-query portal must produce one result set', { code: '0A000' });
-          }
-          const result = results[0];
-          if (result === undefined) {
-            throw new PostgresError('Query handler returned no result');
-          }
-          commandTagForResult(result);
+          const result = await this.loadPortalResult(portal, signal);
           this.assertPortalResultMatchesDescription(portal, result);
-          portal.result = result;
-          portal.rows = createRowIterator(result.rows);
         }
         await this.writePortalRows(portal, maxRows, signal);
         if (portal.result?.transactionStatus !== undefined) {
           await this.updateTransactionStatus(portal.result.transactionStatus);
         }
-      });
+      }, portal.queryController);
     } catch (cause) {
       const error = toError(cause);
       if (error instanceof PostgresError && error.code === '57014') {
@@ -852,15 +860,51 @@ export class PostgresConnection {
   }
 
   private async describePortal(portal: Portal): Promise<QueryDescription> {
-    if (portal.description !== undefined) {
+    if (portal.description?.columns !== undefined) {
       return portal.description;
     }
-    const description = await this.describeStatement(portal.statement);
-    portal.description = description;
-    if (description.columns !== undefined) {
-      expandFormats(portal.resultFormats, description.columns.length);
+    const description = portal.description ?? await this.describeStatement(portal.statement);
+    if (this.options.describe !== undefined) {
+      portal.description = description;
+      return description;
     }
-    return description;
+    const queryController = new AbortController();
+    portal.queryController = queryController;
+    const result = await this.withQuerySignal(
+      (signal) => this.loadPortalResult(portal, signal),
+      queryController,
+    );
+    const inferredDescription: QueryDescription = result.columns === undefined
+      ? { parameterTypes: description.parameterTypes }
+      : { parameterTypes: description.parameterTypes, columns: result.columns };
+    portal.description = inferredDescription;
+    if (inferredDescription.columns !== undefined) {
+      expandFormats(portal.resultFormats, inferredDescription.columns.length);
+    }
+    return inferredDescription;
+  }
+
+  private async loadPortalResult(portal: Portal, signal: AbortSignal): Promise<QueryResult> {
+    if (portal.result !== undefined) {
+      return portal.result;
+    }
+    const output = await this.options.execute({
+      input: { mode: 'extended', query: portal.statement.query, parameters: portal.parameters },
+      context: this.requireContext(),
+      signal,
+    });
+    const results = Array.isArray(output) ? output as readonly QueryResult[] : [output as QueryResult];
+    if (results.length !== 1) {
+      throw new PostgresError('An extended-query portal must produce one result set', { code: '0A000' });
+    }
+    const result = results[0];
+    if (result === undefined) {
+      throw new PostgresError('Query handler returned no result');
+    }
+    commandTagForResult(result);
+    portal.result = result;
+    portal.rows = createRowIterator(result.rows);
+    return result;
   }
 
   private assertPortalResultMatchesDescription(portal: Portal, result: QueryResult): void {
@@ -903,8 +947,14 @@ export class PostgresConnection {
         portal.pendingRow = undefined;
         if (next.done) {
           portal.complete = true;
+          const appendComplete = batch.appendMessage(encodeBackendMessage(
+            'C',
+            new BufferWriter().writeCString(commandTagForResult(result)).toBuffer(),
+          ));
+          if (appendComplete !== undefined) {
+            await appendComplete;
+          }
           await batch.flush();
-          await this.sendCommandComplete(commandTagForResult(result), signal);
           return;
         }
         const row = next.value;
@@ -983,12 +1033,15 @@ export class PostgresConnection {
           }
         }
       }
-      await batch.flush();
     } catch (cause) {
       await batch.flush()?.catch(() => undefined);
       throw cause;
     }
-    await this.sendCommandComplete(commandTag, signal);
+    const appendComplete = batch.appendMessage(encodeBackendMessage('C', new BufferWriter().writeCString(commandTag).toBuffer()));
+    if (appendComplete !== undefined) {
+      await appendComplete;
+    }
+    await batch.flush();
     if (result.transactionStatus !== undefined) {
       await this.updateTransactionStatus(result.transactionStatus);
     }
@@ -1018,8 +1071,11 @@ export class PostgresConnection {
     await Promise.all(portals.map((portal) => closePortal(portal)));
   }
 
-  private async withQuerySignal<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const controller = new AbortController();
+  private async withQuerySignal<T>(
+    operation: (signal: AbortSignal) => Promise<T>,
+    existingController?: AbortController,
+  ): Promise<T> {
+    const controller = existingController ?? new AbortController();
     this.activeQuery = controller;
     try {
       return await waitForAbort(Promise.resolve().then(() => operation(controller.signal)), controller.signal);
@@ -1110,13 +1166,14 @@ function readFormatCodes(reader: BufferReader): WireFormat[] {
   return formats;
 }
 
-function createBackendKeys(): { processId: number; secretKey: number } {
-  const bytes = randomBytes(8);
-  let processId = bytes.readUInt32BE(0);
+function createBackendKeys(protocolMinor: number): { processId: number; secretKey: number; secretKeyBytes: Buffer } {
+  const processIdBytes = randomBytes(4);
+  let processId = processIdBytes.readUInt32BE(0);
   if (processId === 0) {
     processId = 1;
   }
-  return { processId, secretKey: bytes.readUInt32BE(4) };
+  const secretKeyBytes = randomBytes(protocolMinor >= 2 ? 32 : 4);
+  return { processId, secretKey: secretKeyBytes.readUInt32BE(0), secretKeyBytes };
 }
 
 function authFailure(cause: unknown): PostgresError {

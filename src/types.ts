@@ -1,4 +1,5 @@
 import type { ConnectionOptions, SecureContextOptions } from 'node:tls';
+import type { PostgresError } from './errors.js';
 
 export type TransactionStatus = 'I' | 'T' | 'E';
 export type WireFormat = 0 | 1;
@@ -141,6 +142,7 @@ export interface PostgresProtocolClientOptions {
   readonly replication?: 'database' | 'physical';
   readonly startupParameters?: Readonly<Record<string, string>>;
   readonly onNotification?: (notification: PostgresNotification) => void;
+  readonly onNotice?: (notice: PostgresError) => void;
 }
 
 export interface PostgresPreparedStatementOptions {
