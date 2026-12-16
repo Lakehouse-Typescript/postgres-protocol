@@ -49,6 +49,37 @@ const describe = (portal) => encodeBackendMessage('D', new BufferWriter().writeB
 const execute = (portal) => encodeBackendMessage('E', new BufferWriter().writeCString(portal).writeInt32(0).toBuffer());
 const sync = encodeBackendMessage('S');
 
+test('query errors preserve explicit SQLSTATE and hide unexpected details', { timeout: 5000 }, async () => {
+  const reported = [];
+  const server = serverWith({
+    execute: ({ input }) => {
+      if (input.query === 'unsupported') {
+        throw new PostgresError('This query is not supported', { code: '0A000' });
+      }
+      if (input.query === 'private failure') throw new Error('private database detail');
+      return { commandTag: 'OK' };
+    },
+    onError: (error) => reported.push(error.message),
+  });
+  let client;
+  try {
+    client = await connect(await listen(server));
+    await assert.rejects(client.query('unsupported'), {
+      code: '0A000', message: 'This query is not supported',
+    });
+    assert.equal((await client.query('select 1'))[0].commandTag, 'OK');
+
+    await assert.rejects(client.query('private failure', []), {
+      code: 'XX000', message: 'Internal server error',
+    });
+    assert.equal((await client.query('select 1'))[0].commandTag, 'OK');
+    assert.ok(reported.includes('private database detail'));
+  } finally {
+    await client?.close();
+    await server.close();
+  }
+});
+
 test('invalid simple-query encoding returns ReadyForQuery and allows reuse', { timeout: 5000 }, async () => {
   const server = serverWith();
   let raw;
@@ -111,6 +142,22 @@ test('unsupported startup encoding is fatal', { timeout: 5000 }, async () => {
   } finally {
     raw?.reader.detach();
     raw?.socket.destroy();
+    await server.close();
+  }
+});
+
+test('unexpected startup callback errors stay on the server', { timeout: 5000 }, async () => {
+  const reported = [];
+  const server = serverWith({
+    onConnect: () => { throw new Error('private startup detail'); },
+    onError: (error) => reported.push(error.message),
+  });
+  try {
+    await assert.rejects(connect(await listen(server)), {
+      code: 'XX000', message: 'Internal server error',
+    });
+    assert.deepEqual(reported, ['private startup detail']);
+  } finally {
     await server.close();
   }
 });
@@ -238,7 +285,9 @@ test('unreached COPY results are released after a simple query fails', { timeout
   let client;
   try {
     client = await connect(await listen(server));
-    await assert.rejects(client.query('multiple'), /row failed/);
+    await assert.rejects(client.query('multiple'), {
+      code: 'XX000', message: 'Internal server error',
+    });
     assert.equal(aborted, 1);
     assert.equal(returned, 1);
   } finally {

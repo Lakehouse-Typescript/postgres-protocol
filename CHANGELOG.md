@@ -23,6 +23,10 @@
 - Decoding streamed changes from PostgreSQL subtransactions.
 - COPY input stops when the server reports an error.
 - Cancellation connections use the configured transport encryption.
+- Unexpected server exceptions return a generic client error while **onError**
+  receives the original exception.
+- Server examples return SQL errors for unsupported queries, with clearer
+  guidance for SQLSTATEs and authentication modes.
 
 ## 0.2.0 — 2026-12-13
 

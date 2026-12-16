@@ -52,6 +52,7 @@ example returns one row for SELECT 1:
 import {
   createPostgresProtocolServer,
   createScramVerifier,
+  PostgresError,
 } from 'postgres-protocol';
 
 const password = process.env.PG_PASSWORD;
@@ -71,10 +72,10 @@ const server = createPostgresProtocolServer({
   },
   describe: ({ parameterTypes }) => ({ parameterTypes, columns }),
   execute: ({ input }) => {
-    if (input.query.trim().toLowerCase() === 'select 1') {
+    if (input.query.trim().replace(/;$/, '').toLowerCase() === 'select 1') {
       return { commandTag: 'SELECT 1', columns, rows: [['1']] };
     }
-    return { commandTag: 'OK' };
+    throw new PostgresError('This example supports only SELECT 1', { code: '0A000' });
   },
 });
 

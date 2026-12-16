@@ -332,7 +332,7 @@ export class PostgresConnection {
       this.callbacks.reportError(error, this.context);
       if (((!this.tlsHandshakeStarted && !this.gssHandshakeStarted) || this.secure) && !this.socket.destroyed && !this.stream.destroyed) {
         try {
-          await this.send(encodeErrorResponse(error, 'E', this.wireCodec));
+          await this.send(encodeErrorResponse(toClientError(error), 'E', this.wireCodec));
         } catch {
           this.socket.destroy();
         }
@@ -797,7 +797,7 @@ export class PostgresConnection {
         if (this.context?.transactionStatus === 'T') {
           this.context.transactionStatus = 'E';
         }
-        await this.send(encodeErrorResponse(error, 'E', this.wireCodec));
+        await this.send(encodeErrorResponse(toClientError(error), 'E', this.wireCodec));
         if (error instanceof PostgresError && error.severity === 'FATAL') {
           return;
         }
@@ -907,7 +907,7 @@ export class PostgresConnection {
       if (this.context?.transactionStatus === 'T') {
         this.context.transactionStatus = 'E';
       }
-      await this.send(encodeErrorResponse(error, 'E', this.wireCodec));
+      await this.send(encodeErrorResponse(toClientError(error), 'E', this.wireCodec));
     }
     if (this.context?.transactionStatus === 'I') {
       await this.closeAllPortals();
@@ -1729,6 +1729,12 @@ function authFailure(cause: unknown): PostgresError {
 
 function toError(cause: unknown): Error {
   return cause instanceof Error ? cause : new Error(String(cause));
+}
+
+function toClientError(error: Error): PostgresError {
+  return error instanceof PostgresError
+    ? error
+    : new PostgresError('Internal server error', { code: 'XX000' });
 }
 
 function commandTagForResult(result: QueryResult): string {

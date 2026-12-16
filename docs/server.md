@@ -13,6 +13,7 @@ This example accepts SCRAM-SHA-256 authentication and returns one row for
 import {
   createPostgresProtocolServer,
   createScramVerifier,
+  PostgresError,
 } from 'postgres-protocol';
 
 const password = process.env.PG_PASSWORD;
@@ -32,10 +33,10 @@ const server = createPostgresProtocolServer({
   },
   describe: ({ parameterTypes }) => ({ parameterTypes, columns }),
   execute: ({ input }) => {
-    if (input.query.trim().toLowerCase() === 'select 1') {
+    if (input.query.trim().replace(/;$/, '').toLowerCase() === 'select 1') {
       return { commandTag: 'SELECT 1', columns, rows: [['1']] };
     }
-    return { commandTag: 'OK' };
+    throw new PostgresError('This example supports only SELECT 1', { code: '0A000' });
   },
 });
 
@@ -104,6 +105,21 @@ The **execute** callback receives:
 Return one **QueryResult** or an array of results. A simple query can contain
 several commands, so the callback can return several results. An extended
 query returns one result set.
+
+Throw **PostgresError** when a query fails. Set its SQLSTATE **code** and
+client-safe message. Optional **detail** and **hint** fields are sent to the
+client too. For example, **0A000** means the server does not support the
+requested feature:
+
+~~~ts
+throw new PostgresError('This query is not supported', { code: '0A000' });
+~~~
+
+The server sends these errors to the client and calls **onError**. An ordinary
+**Error** is reported through **onError** with its original details, while the
+client receives **Internal server error** with SQLSTATE **XX000**. This keeps
+unexpected internal details on the server. Use **PostgresError** when you want
+to send a specific message to the client.
 
 A result can include **columns**, **rows**, a **commandTag**, and
 **transactionStatus**. A row is an array of values. Rows may be an array or
@@ -198,18 +214,16 @@ return {
 };
 ~~~
 
-## Authentication and TLS
+## SCRAM, trust, and TLS
 
-The server supports two authentication modes:
-
-- **scram-sha-256**: return a stored **ScramVerifier** from **getVerifier**.
-  Use **createScramVerifier(password)** to create one. It generates a random
-  salt and uses 4096 iterations by default.
-- **trust**: accept the connection without a PostgreSQL password challenge.
-  The host application supplies the access-control checks for this mode.
-
-With TLS configured, SCRAM authentication also offers
+For SCRAM-SHA-256, set **authentication.mode** to **scram-sha-256** and return
+a stored **ScramVerifier** from **getVerifier**. Use
+**createScramVerifier(password)** to create one. It generates a random salt
+and uses 4096 iterations by default. With TLS, SCRAM also offers
 **SCRAM-SHA-256-PLUS** using the server certificate for channel binding.
+
+Set **authentication.mode** to **trust** to accept a connection without a
+password challenge. The host application supplies the access-control checks.
 
 Set **tls** to Node.js TLS key and certificate options to support PostgreSQL
 SSL requests and direct TLS connections using PostgreSQL ALPN. Set
