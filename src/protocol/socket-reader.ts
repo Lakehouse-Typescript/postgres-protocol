@@ -100,6 +100,17 @@ export class SocketReader {
   }
 
   private take(length: number): Buffer {
+    const first = this.chunks[0];
+    if (first !== undefined && first.length >= length) {
+      const value = first.subarray(0, length);
+      if (first.length === length) {
+        this.chunks.shift();
+      } else {
+        this.chunks[0] = releaseLargeBuffer(first.subarray(length));
+      }
+      this.bufferedBytes -= length;
+      return releaseLargeBuffer(value);
+    }
     const output = Buffer.allocUnsafe(length);
     let written = 0;
     while (written < length) {
@@ -114,7 +125,7 @@ export class SocketReader {
       if (count === chunk.length) {
         this.chunks.shift();
       } else {
-        this.chunks[0] = chunk.subarray(count);
+        this.chunks[0] = releaseLargeBuffer(chunk.subarray(count));
       }
     }
     return output;
@@ -124,4 +135,9 @@ export class SocketReader {
     this.closedError ??= error;
     this.pending?.reject(this.closedError);
   }
+}
+
+function releaseLargeBuffer(value: Buffer): Buffer {
+  const backingBytes = value.buffer.byteLength;
+  return backingBytes >= 64 * 1024 && value.length * 8 < backingBytes ? Buffer.from(value) : value;
 }

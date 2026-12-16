@@ -2,22 +2,35 @@ import { randomBytes } from 'node:crypto';
 import { debuglog } from 'node:util';
 import { TLSSocket, type SecureContext } from 'node:tls';
 import type { Socket } from 'node:net';
-import type { Duplex } from 'node:stream';
+import { Duplex } from 'node:stream';
 import { PostgresError, PostgresProtocolError } from './errors.js';
 import { createScramChallenge, parseScramVerifier } from './scram.js';
+import { tlsServerEndPoint } from './tls-channel-binding.js';
+import { readOAuthToken, validateDiscoveryUrl } from './oauth.js';
+import { negotiateGssEncryption } from './gss-transport.js';
+import { equalPasswordResponse, md5ChallengeResponse } from './password-auth.js';
+import { getPostgresTextCodec, type PostgresTextCodec, utf8Codec } from './text-encoding.js';
 import type {
   BoundParameter,
+  CopyFormat,
+  CopyBothChannel,
+  CopyBothResult,
+  CopyInResult,
+  CopyOutResult,
+  GssEncryptionContext,
   PostgresProtocolServerOptions,
   QueryDescription,
   QueryResult,
   QueryRows,
   QueryRow,
   ScramVerifier,
+  ServerQueryResult,
   SessionContext,
   StartupRequest,
   WireFormat,
 } from './types.js';
 import { BufferReader, BufferWriter, encodeBackendMessage } from './protocol/codec.js';
+import { decodeFunctionCall, encodeFunctionResponse } from './protocol/function-call.js';
 import {
   dataRowMessageLength,
   encodeDataRowInto,
@@ -43,10 +56,13 @@ class OutputBatch {
   private readonly buffer = Buffer.allocUnsafe(outputBatchBytes);
   private bufferedBytes = 0;
 
-  constructor(private readonly send: (data: Buffer) => Promise<void>) {}
+  constructor(
+    private readonly send: (data: Buffer) => Promise<void>,
+    private readonly encoding: PostgresTextCodec,
+  ) {}
 
   appendRow(row: QueryRow, columnCount: number, formats: readonly WireFormat[]): Promise<void> | undefined {
-    if (columnCount === 1 && row.length === 1 && (formats.length === 0 || formats.length === 1) && (formats[0] ?? 0) === 0) {
+    if (this.encoding.name === 'UTF8' && columnCount === 1 && row.length === 1 && (formats.length === 0 || formats.length === 1) && (formats[0] ?? 0) === 0) {
       const value = row[0];
       if (value === undefined) {
         throw new PostgresError('Query row contains an undefined value');
@@ -58,11 +74,11 @@ class OutputBatch {
         return this.appendSingleColumnText(value);
       }
     }
-    const messageLength = dataRowMessageLength(row, columnCount, formats);
+    const messageLength = dataRowMessageLength(row, columnCount, formats, this.encoding);
     if (messageLength > this.buffer.length) {
       const sendRow = (): Promise<void> => {
         const message = Buffer.allocUnsafe(messageLength);
-        encodeDataRowInto(message, 0, row, columnCount, formats, messageLength);
+        encodeDataRowInto(message, 0, row, columnCount, formats, messageLength, this.encoding);
         return this.send(message);
       };
       const flush = this.flush();
@@ -104,7 +120,7 @@ class OutputBatch {
     formats: readonly WireFormat[],
     messageLength: number,
   ): Promise<void> | undefined {
-    encodeDataRowInto(this.buffer, this.bufferedBytes, row, columnCount, formats, messageLength);
+    encodeDataRowInto(this.buffer, this.bufferedBytes, row, columnCount, formats, messageLength, this.encoding);
     this.bufferedBytes += messageLength;
     if (this.bufferedBytes === this.buffer.length) {
       return this.flush();
@@ -201,31 +217,45 @@ interface Portal {
   readonly resultFormats: readonly WireFormat[];
   description: QueryDescription | undefined;
   descriptionSent: boolean;
-  result: QueryResult | undefined;
+  result: ServerQueryResult | undefined;
   rows: AsyncIterator<QueryRow> | undefined;
   pendingRow: QueryRow | undefined;
   complete: boolean;
+  copyStarted: boolean;
   queryController: AbortController | undefined;
 }
 
 type StartupPacket = { readonly request: StartupRequest } | { readonly cancelled: true };
 
 export class PostgresConnection {
+  private textCodec: PostgresTextCodec = utf8Codec;
+
+  private get wireCodec(): PostgresTextCodec {
+    return this.textCodec.name === 'SQL_ASCII'
+      ? getPostgresTextCodec(this.options.parameterStatus?.server_encoding ?? 'UTF8')
+      : this.textCodec;
+  }
   private stream: Duplex;
   private reader: SocketReader;
   private secure = false;
   private tlsHandshakeStarted = false;
+  private gssHandshakeStarted = false;
+  private gssEncryptionContext: GssEncryptionContext | undefined;
   private context: SessionContext | undefined;
   private activeQuery: AbortController | undefined;
   private readonly statements = new Map<string, PreparedStatement>();
   private readonly portals = new Map<string, Portal>();
   private skipUntilSync = false;
+  private discardCopyInput = false;
+  private pendingFrontendMessage: Promise<FrontendMessage> | undefined;
   private registered = false;
   private sslRequested = false;
   private gssEncRequested = false;
   private readonly maxMessageBytes: number;
   private readonly maxBufferedBytes: number;
   private negotiatedProtocolMinor = 0;
+  private sessionState: 'starting' | 'ready' | 'closed' = 'starting';
+  private readonly startupMessages: Buffer[] = [];
 
   constructor(
     private readonly socket: Socket,
@@ -252,14 +282,20 @@ export class PostgresConnection {
       if ('cancelled' in packet) {
         return;
       }
-      if (this.options.requireTls === true && !this.secure) {
+      if (this.options.requireTls === true && !(this.stream instanceof TLSSocket)) {
         throw new PostgresError('A TLS connection is required', { code: '28000', severity: 'FATAL' });
       }
-      if (packet.request.parameters.client_encoding !== undefined && !isUtf8Encoding(packet.request.parameters.client_encoding)) {
-        throw new PostgresError('This server session uses UTF8 client encoding', { code: '0A000', severity: 'FATAL' });
+      try {
+        this.textCodec = getPostgresTextCodec(packet.request.parameters.client_encoding ?? 'UTF8');
+      } catch (cause) {
+        if (cause instanceof PostgresError) {
+          throw new PostgresError(cause.message, { code: cause.code, severity: 'FATAL' });
+        }
+        throw cause;
       }
       await this.negotiateProtocol(packet.request);
       const keys = createBackendKeys(this.negotiatedProtocolMinor);
+      const connection = this;
       this.context = {
         user: packet.request.user,
         database: packet.request.database,
@@ -267,6 +303,14 @@ export class PostgresConnection {
         processId: keys.processId,
         secretKey: keys.secretKey,
         transactionStatus: 'I',
+        get clientEncoding() { return connection.textCodec.name; },
+        setClientEncoding: async (encoding) => this.setClientEncoding(encoding),
+        sendNotification: async (channel, payload = '', processId = keys.processId) => this.sendAsyncMessage(
+          encodeBackendMessage('A', new BufferWriter(this.wireCodec).writeUInt32(processId).writeCString(channel).writeCString(payload).toBuffer()),
+        ),
+        sendNotice: async (message, options = {}) => this.sendAsyncMessage(
+          encodeErrorResponse(new PostgresError(message, { severity: 'NOTICE', code: '00000', ...options }), 'N', this.wireCodec),
+        ),
       };
       connectionDebug('startup user=%s database=%s protocol=%d.%d tls=%s', packet.request.user, packet.request.database, packet.request.protocolMajor, packet.request.protocolMinor, String(this.secure));
       await this.authenticate(packet.request);
@@ -275,26 +319,34 @@ export class PostgresConnection {
       await this.writeStartupStatus(packet.request);
       this.callbacks.registerSession(this.context, keys.secretKeyBytes, () => this.activeQuery?.abort());
       this.registered = true;
-      await this.send(encodeBackendMessage('K', new BufferWriter().writeUInt32(keys.processId).writeBytes(keys.secretKeyBytes).toBuffer()));
+      await this.send(encodeBackendMessage('K', new BufferWriter(this.wireCodec).writeUInt32(keys.processId).writeBytes(keys.secretKeyBytes).toBuffer()));
       await this.sendReadyForQuery();
+      while (this.startupMessages.length > 0) {
+        const message = this.startupMessages.shift();
+        if (message !== undefined) await this.send(message);
+      }
+      this.sessionState = 'ready';
       await this.messageLoop();
     } catch (cause) {
       const error = toError(cause);
       this.callbacks.reportError(error, this.context);
-      if ((!this.tlsHandshakeStarted || this.secure) && !this.socket.destroyed && !this.stream.destroyed) {
+      if (((!this.tlsHandshakeStarted && !this.gssHandshakeStarted) || this.secure) && !this.socket.destroyed && !this.stream.destroyed) {
         try {
-          await this.send(encodeErrorResponse(error));
+          await this.send(encodeErrorResponse(error, 'E', this.wireCodec));
         } catch {
           this.socket.destroy();
         }
       }
     } finally {
+      this.sessionState = 'closed';
+      this.startupMessages.length = 0;
       clearTimeout(authenticationTimer);
       this.activeQuery?.abort();
       if (this.registered && this.context !== undefined) {
         this.callbacks.unregisterSession(this.context);
       }
       this.reader.detach();
+      if (this.stream !== this.socket) this.stream.destroy();
       this.socket.destroy();
       await Promise.all(Array.from(this.portals.values(), (portal) => closePortal(portal)));
       this.portals.clear();
@@ -312,13 +364,21 @@ export class PostgresConnection {
   private async readStartupPacket(): Promise<StartupPacket> {
     for (;;) {
       const lengthBytes = await this.reader.readExactly(4);
+      if (lengthBytes[0] === 0x16 && !this.secure && !this.sslRequested && !this.gssEncRequested) {
+        if (this.secureContext === undefined) {
+          throw new PostgresProtocolError('Direct TLS is unavailable');
+        }
+        const buffered = await this.reader.readExactly(this.reader.bufferedLength);
+        await this.upgradeToTls(Buffer.concat([lengthBytes, buffered]));
+        continue;
+      }
       const length = lengthBytes.readUInt32BE(0);
       this.validatePacketLength(length, 8, Math.min(maxStartupPacketBytes, this.maxMessageBytes));
       const rest = await this.reader.readExactly(length - 4);
       const packet = Buffer.concat([lengthBytes, rest], length);
       const code = packet.readInt32BE(4);
       if (code === sslRequestCode) {
-        if (this.sslRequested) {
+        if (this.sslRequested || this.secure) {
           throw new PostgresProtocolError('SSLRequest can only be sent once');
         }
         this.sslRequested = true;
@@ -334,7 +394,7 @@ export class PostgresConnection {
         continue;
       }
       if (code === gssEncRequestCode) {
-        if (this.gssEncRequested) {
+        if (this.gssEncRequested || this.secure) {
           throw new PostgresProtocolError('GSSENCRequest can only be sent once');
         }
         this.gssEncRequested = true;
@@ -342,7 +402,23 @@ export class PostgresConnection {
           throw new PostgresProtocolError('GSSENCRequest must be eight bytes');
         }
         this.assertNoBufferedInput('GSSENCRequest');
-        await this.writeRaw(Buffer.from('N'));
+        if (this.options.gssEncryption === undefined) {
+          await this.writeRaw(Buffer.from('N'));
+          continue;
+        }
+        let context: GssEncryptionContext;
+        try {
+          context = await this.options.gssEncryption.createContext();
+        } catch (cause) {
+          this.callbacks.reportError(toError(cause), this.context);
+          throw new PostgresError('GSS encryption setup failed', { code: '08004', severity: 'FATAL' });
+        }
+        this.gssHandshakeStarted = true;
+        await this.writeRaw(Buffer.from('G'));
+        this.stream = await negotiateGssEncryption(this.socket, this.reader, context, false);
+        this.reader = new SocketReader(this.stream, this.maxBufferedBytes);
+        this.gssEncryptionContext = context;
+        this.secure = true;
         continue;
       }
       if (code === cancelRequestCode) {
@@ -359,7 +435,7 @@ export class PostgresConnection {
   }
 
   private parseStartup(body: Buffer): StartupRequest {
-    const reader = new BufferReader(body);
+    const reader = new BufferReader(body, this.wireCodec);
     const protocol = reader.readUInt32();
     const protocolMajor = protocol >>> 16;
     const protocolMinor = protocol & 0xffff;
@@ -403,29 +479,39 @@ export class PostgresConnection {
     if (request.protocolMinor === selectedMinor && unsupportedOptions.length === 0) {
       return;
     }
-    const writer = new BufferWriter().writeInt32(selectedMinor).writeInt32(unsupportedOptions.length);
+    const writer = new BufferWriter(this.wireCodec).writeUInt32(0x00030000 | selectedMinor).writeInt32(unsupportedOptions.length);
     for (const option of unsupportedOptions) {
       writer.writeCString(option);
     }
     await this.send(encodeBackendMessage('v', writer.toBuffer()));
   }
 
-  private async upgradeToTls(): Promise<void> {
+  private async upgradeToTls(directInput?: Buffer): Promise<void> {
     if (this.reader.detach() !== 0) {
       throw new PostgresProtocolError('Unexpected input before TLS negotiation');
     }
-    await this.writeRaw(Buffer.from('S'));
+    if (directInput === undefined) await this.writeRaw(Buffer.from('S'));
     this.tlsHandshakeStarted = true;
     this.socket.pause();
-    const tlsSocket = new TLSSocket(this.socket, {
+    let transport: Duplex = this.socket;
+    if (directInput !== undefined) {
+      this.socket.unshift(directInput);
+      transport = Duplex.from({ readable: this.socket, writable: this.socket });
+    }
+    const tlsSocket = new TLSSocket(transport, {
       isServer: true,
       secureContext: this.secureContext,
+      ALPNProtocols: ['postgresql'],
     });
     this.stream = tlsSocket;
     this.reader = new SocketReader(tlsSocket, this.maxBufferedBytes);
     await new Promise<void>((resolve, reject) => {
       const onSecure = (): void => {
         cleanup();
+        if (directInput !== undefined && tlsSocket.alpnProtocol !== 'postgresql') {
+          reject(new PostgresProtocolError('Direct TLS requires PostgreSQL ALPN'));
+          return;
+        }
         this.secure = true;
         resolve();
       };
@@ -445,13 +531,127 @@ export class PostgresConnection {
   }
 
   private async authenticate(request: StartupRequest): Promise<void> {
-    if (this.options.authentication.mode === 'trust') {
+    const authentication = this.options.authentication;
+    if (authentication.mode === 'trust') {
       await this.sendAuthCode(0);
       return;
     }
+    if (authentication.mode === 'password') {
+      if (!this.secure && authentication.allowUnencrypted !== true) {
+        throw new PostgresError('Password authentication requires an encrypted connection', { code: '28000', severity: 'FATAL' });
+      }
+      await this.sendAuthCode(3);
+      const response = await this.readFrontendMessage(maxAuthenticationMessageBytes);
+      if (response.type !== 'p') throw new PostgresProtocolError('Expected a password response');
+      const reader = new BufferReader(response.body);
+      const password = reader.readCString();
+      reader.assertDone();
+      let accepted = false;
+      try {
+        accepted = await authentication.verifyPassword(password, request);
+      } catch {
+        accepted = false;
+      }
+      if (!accepted) throw new PostgresError('Password authentication failed', { code: '28P01', severity: 'FATAL' });
+      await this.sendAuthCode(0);
+      return;
+    }
+    if (authentication.mode === 'md5') {
+      let verifier: string | null = null;
+      try {
+        verifier = await authentication.getVerifier(request);
+        if (verifier !== null) md5ChallengeResponse(verifier, Buffer.alloc(4));
+      } catch (cause) {
+        this.callbacks.reportError(toError(cause), this.context);
+        verifier = null;
+      }
+      const salt = randomBytes(4);
+      const expected = md5ChallengeResponse(verifier ?? 'md5' + randomBytes(16).toString('hex'), salt);
+      await this.sendAuthData(5, salt);
+      const response = await this.readFrontendMessage(maxAuthenticationMessageBytes);
+      if (response.type !== 'p') throw new PostgresProtocolError('Expected an MD5 password response');
+      const reader = new BufferReader(response.body);
+      const actual = reader.readCString();
+      reader.assertDone();
+      if (!equalPasswordResponse(actual, expected) || verifier === null) {
+        throw new PostgresError('Password authentication failed', { code: '28P01', severity: 'FATAL' });
+      }
+      await this.sendAuthCode(0);
+      return;
+    }
+    if ('createContext' in authentication) {
+      if (authentication.mode === 'gss' && this.gssEncryptionContext !== undefined) {
+        if (!await this.gssAuthenticationCallback(() => authentication.authorize(this.gssEncryptionContext!, request))) {
+          throw new PostgresError('GSS authentication failed', { code: '28P01', severity: 'FATAL' });
+        }
+        await this.sendAuthCode(0);
+        return;
+      }
+      const context = await this.gssAuthenticationCallback(() => authentication.createContext(request));
+      try {
+        await this.sendAuthCode(authentication.mode === 'gss' ? 7 : 9);
+        for (;;) {
+          const message = await this.readFrontendMessage(maxAuthenticationMessageBytes);
+          if (message.type !== 'p') throw new PostgresProtocolError('Expected a GSS authentication response');
+          const result = await this.gssAuthenticationCallback(() => context.step(message.body));
+          if (result.complete) {
+            if (!await this.gssAuthenticationCallback(() => authentication.authorize(context, request))) {
+              throw new PostgresError('GSS authentication failed', { code: '28P01', severity: 'FATAL' });
+            }
+            if (result.token.length > 0) await this.sendAuthData(8, result.token);
+            await this.sendAuthCode(0);
+            return;
+          }
+          await this.sendAuthData(8, result.token);
+        }
+      } finally {
+        try {
+          await context.dispose?.();
+        } catch (cause) {
+          this.callbacks.reportError(toError(cause), this.context);
+        }
+      }
+    }
+    if (authentication.mode === 'oauth') {
+      if (!(this.stream instanceof TLSSocket)) throw new PostgresError('OAuth requires TLS', { code: '28000', severity: 'FATAL' });
+      validateDiscoveryUrl(authentication.discoveryUrl);
+      await this.sendAuthData(10, Buffer.from('OAUTHBEARER\0\0', 'ascii'));
+      const first = this.readSaslInitialResponse(await this.readFrontendMessage(maxAuthenticationMessageBytes));
+      if (first.mechanism !== 'OAUTHBEARER') {
+        throw new PostgresError('Unsupported SASL mechanism', { code: '0A000', severity: 'FATAL' });
+      }
+      let initial = first.initial;
+      if (initial === undefined) {
+        await this.sendAuthData(11, Buffer.alloc(0));
+        const response = await this.readFrontendMessage(maxAuthenticationMessageBytes);
+        if (response.type !== 'p') throw new PostgresProtocolError('Expected an OAuth response');
+        initial = response.body;
+      }
+      const token = readOAuthToken(initial);
+      let accepted = false;
+      if (token !== null) {
+        try {
+          accepted = await authentication.validateToken(token, request);
+        } catch {
+          accepted = false;
+        }
+      }
+      if (accepted) {
+        await this.sendAuthCode(0);
+        return;
+      }
+      await this.sendAuthData(11, Buffer.from(JSON.stringify({
+        status: 'invalid_token', 'openid-configuration': authentication.discoveryUrl, scope: authentication.scope,
+      })));
+      const response = await this.readFrontendMessage(maxAuthenticationMessageBytes);
+      if (response.type !== 'p' || !response.body.equals(Buffer.from([1]))) {
+        throw new PostgresProtocolError('Expected an OAuth failure response');
+      }
+      throw new PostgresError('OAuth authentication failed', { code: '28P01', severity: 'FATAL' });
+    }
     let verifier: ScramVerifier | null;
     try {
-      verifier = await this.options.authentication.getVerifier(request);
+      verifier = await authentication.getVerifier(request);
       if (verifier !== null) {
         verifier = parseScramVerifier(verifier);
       }
@@ -460,17 +660,35 @@ export class PostgresConnection {
       throw new PostgresError('Authentication configuration could not be loaded', { code: '28000', severity: 'FATAL' });
     }
     const knownUser = verifier !== null;
-    const exchange = createScramChallenge(verifier ?? this.callbacks.fakeVerifier(request.user));
-    const mechanisms = new BufferWriter()
-      .writeInt32(10)
-      .writeCString('SCRAM-SHA-256')
-      .writeBytes(Buffer.from([0]));
+    const certificate = this.stream instanceof TLSSocket ? this.stream.getCertificate() : null;
+    const binding = certificate !== null && 'raw' in certificate && Buffer.isBuffer(certificate.raw)
+      ? tlsServerEndPoint(certificate.raw)
+      : undefined;
+    const mechanisms = new BufferWriter(this.wireCodec)
+      .writeInt32(10);
+    if (binding !== undefined) mechanisms.writeCString('SCRAM-SHA-256-PLUS');
+    mechanisms.writeCString('SCRAM-SHA-256').writeBytes(Buffer.from([0]));
     await this.send(encodeBackendMessage('R', mechanisms.toBuffer()));
     const firstMessage = await this.readFrontendMessage(maxAuthenticationMessageBytes);
-    const clientFirst = this.readSaslInitialResponse(firstMessage);
+    const response = this.readSaslInitialResponse(firstMessage);
+    const { mechanism } = response;
+    if (mechanism !== 'SCRAM-SHA-256' && (mechanism !== 'SCRAM-SHA-256-PLUS' || binding === undefined)) {
+      throw new PostgresError('Unsupported SASL mechanism', { code: '0A000', severity: 'FATAL' });
+    }
+    let initial = response.initial;
+    if (initial === undefined) {
+      await this.sendAuthData(11, Buffer.alloc(0));
+      const message = await this.readFrontendMessage(maxAuthenticationMessageBytes);
+      if (message.type !== 'p') throw new PostgresProtocolError('Expected a SCRAM initial response');
+      initial = message.body;
+    }
+    const exchange = createScramChallenge(verifier ?? this.callbacks.fakeVerifier(request.user), {
+      ...(mechanism === 'SCRAM-SHA-256-PLUS' && binding !== undefined ? { channelBinding: binding } : {}),
+      supportsChannelBinding: binding !== undefined,
+    });
     let serverFirst: Buffer;
     try {
-      serverFirst = exchange.receiveClientFirst(clientFirst);
+      serverFirst = exchange.receiveClientFirst(initial);
     } catch (cause) {
       throw authFailure(cause);
     }
@@ -492,37 +710,44 @@ export class PostgresConnection {
     await this.sendAuthCode(0);
   }
 
-  private readSaslInitialResponse(message: FrontendMessage): Buffer {
+  private async gssAuthenticationCallback<T>(callback: () => T | Promise<T>): Promise<T> {
+    try {
+      return await callback();
+    } catch (cause) {
+      this.callbacks.reportError(toError(cause), this.context);
+      throw new PostgresError('GSS authentication failed', { code: '28P01', severity: 'FATAL' });
+    }
+  }
+
+  private readSaslInitialResponse(message: FrontendMessage): { mechanism: string; initial: Buffer | undefined } {
     if (message.type !== 'p') {
       throw new PostgresError('Expected a SASL initial response', { code: '08P01', severity: 'FATAL' });
     }
-    const reader = new BufferReader(message.body);
+    const reader = new BufferReader(message.body, this.wireCodec);
     const mechanism = reader.readCString();
-    if (mechanism !== 'SCRAM-SHA-256') {
-      throw new PostgresError('Unsupported SASL mechanism', { code: '0A000', severity: 'FATAL' });
-    }
     const length = reader.readInt32();
-    if (length < 0) {
-      throw new PostgresError('SCRAM requires an initial response', { code: '08P01', severity: 'FATAL' });
+    if (length === -1) {
+      reader.assertDone();
+      return { mechanism, initial: undefined };
     }
+    if (length < 0) throw new PostgresProtocolError('Invalid SASL initial response length');
     const initial = reader.readBytes(length);
     reader.assertDone();
-    return initial;
+    return { mechanism, initial };
   }
 
   private async sendAuthCode(code: number): Promise<void> {
-    await this.send(encodeBackendMessage('R', new BufferWriter().writeInt32(code).toBuffer()));
+    await this.send(encodeBackendMessage('R', new BufferWriter(this.wireCodec).writeInt32(code).toBuffer()));
   }
 
   private async sendAuthData(code: number, data: Buffer): Promise<void> {
-    await this.send(encodeBackendMessage('R', new BufferWriter().writeInt32(code).writeBytes(data).toBuffer()));
+    await this.send(encodeBackendMessage('R', new BufferWriter(this.wireCodec).writeInt32(code).writeBytes(data).toBuffer()));
   }
 
   private async writeStartupStatus(request: StartupRequest): Promise<void> {
     const statuses: Record<string, string> = {
       server_version: this.options.serverVersion ?? '19.0',
       server_encoding: 'UTF8',
-      client_encoding: 'UTF8',
       DateStyle: 'ISO, MDY',
       integer_datetimes: 'on',
       standard_conforming_strings: 'on',
@@ -530,9 +755,10 @@ export class PostgresConnection {
       is_superuser: 'off',
       session_authorization: request.user,
       ...this.options.parameterStatus,
+      client_encoding: this.textCodec.name,
     };
     for (const [name, value] of Object.entries(statuses)) {
-      await this.send(encodeParameterStatus(name, value));
+      await this.send(encodeParameterStatus(name, value, this.wireCodec));
     }
   }
 
@@ -543,6 +769,18 @@ export class PostgresConnection {
       if (message.type === 'X') {
         this.assertEmptyBody(message.body);
         return;
+      }
+      if (this.discardCopyInput) {
+        if (message.type === 'd') {
+          continue;
+        }
+        if (message.type === 'c' || message.type === 'f') {
+          this.discardCopyInput = false;
+          continue;
+        }
+        if (message.type !== 'S' && message.type !== 'H') {
+          this.discardCopyInput = false;
+        }
       }
       if (this.skipUntilSync) {
         if (message.type === 'S') {
@@ -559,7 +797,7 @@ export class PostgresConnection {
         if (this.context?.transactionStatus === 'T') {
           this.context.transactionStatus = 'E';
         }
-        await this.send(encodeErrorResponse(error));
+        await this.send(encodeErrorResponse(error, 'E', this.wireCodec));
         if (error instanceof PostgresError && error.severity === 'FATAL') {
           return;
         }
@@ -599,37 +837,67 @@ export class PostgresConnection {
         this.assertEmptyBody(message.body);
         return;
       case 'F':
-        throw new PostgresError('Function-call protocol is not enabled', { code: '0A000' });
+        await this.handleFunctionCall(message.body);
+        return;
       default:
         throw new PostgresProtocolError('Unknown frontend message type');
     }
   }
 
-  private async handleSimpleQuery(body: Buffer): Promise<void> {
-    const reader = new BufferReader(body);
-    const query = reader.readCString();
-    reader.assertDone();
-    await this.closePortalByName('');
-    if (query.trim().length === 0) {
-      await this.send(encodeBackendMessage('I'));
-      await this.sendReadyForQuery();
-      return;
+  private async handleFunctionCall(body: Buffer): Promise<void> {
+    const input = decodeFunctionCall(body);
+    const execute = this.options.executeFunction;
+    if (execute === undefined) {
+      throw new PostgresError('Function-call handler is not configured', { code: '0A000' });
     }
+    await this.withQuerySignal(async (signal) => {
+      const value = await execute({ input, context: this.requireContext(), signal });
+      await this.send(encodeFunctionResponse(value), signal);
+    });
+    await this.sendReadyForQuery();
+  }
+
+  private async handleSimpleQuery(body: Buffer): Promise<void> {
     try {
-      await this.withQuerySignal(async (signal) => {
-        const output = await this.options.execute({
-          input: { mode: 'simple', query, parameters: [] },
-          context: this.requireContext(),
-          signal,
+      // Replacing the unnamed statement leaves its already-bound named portals alive.
+      this.statements.delete('');
+      await this.closePortalByName('');
+      const reader = new BufferReader(body, this.wireCodec);
+      const query = reader.readCString();
+      reader.assertDone();
+      if (query.trim().length === 0) {
+        await this.send(encodeBackendMessage('I'));
+      } else {
+        await this.withQuerySignal(async (signal) => {
+          const output = await this.options.execute({
+            input: { mode: 'simple', query, parameters: [] },
+            context: this.requireContext(),
+            signal,
+          });
+          const results: readonly ServerQueryResult[] = Array.isArray(output) ? output as readonly ServerQueryResult[] : [output as ServerQueryResult];
+          let consumed = 0;
+          try {
+            if (signal.aborted) throw new Error('Aborted');
+            if (results.length === 0) {
+              await this.send(encodeBackendMessage('I'), signal);
+            }
+            for (const result of results) {
+              if (signal.aborted) throw new Error('Aborted');
+              consumed++;
+              if (isCopyResult(result)) {
+                await this.writeCopy(result, signal);
+                if (result.transactionStatus !== undefined) {
+                  await this.updateTransactionStatus(result.transactionStatus);
+                }
+              } else {
+                await this.writeResult(result, [], signal);
+              }
+            }
+          } finally {
+            await Promise.all(results.slice(consumed).map((result) => disposeUnconsumedResult(result, !signal.aborted)));
+          }
         });
-        const results: readonly QueryResult[] = Array.isArray(output) ? output as readonly QueryResult[] : [output as QueryResult];
-        if (results.length === 0) {
-          await this.send(encodeBackendMessage('I'), signal);
-        }
-        for (const result of results) {
-          await this.writeResult(result, [], signal);
-        }
-      });
+      }
     } catch (cause) {
       const error = toError(cause);
       this.callbacks.reportError(error, this.context);
@@ -639,7 +907,7 @@ export class PostgresConnection {
       if (this.context?.transactionStatus === 'T') {
         this.context.transactionStatus = 'E';
       }
-      await this.send(encodeErrorResponse(error));
+      await this.send(encodeErrorResponse(error, 'E', this.wireCodec));
     }
     if (this.context?.transactionStatus === 'I') {
       await this.closeAllPortals();
@@ -656,13 +924,10 @@ export class PostgresConnection {
   }
 
   private async handleParse(body: Buffer): Promise<void> {
-    const reader = new BufferReader(body);
+    const reader = new BufferReader(body, this.wireCodec);
     const name = reader.readCString();
     const query = reader.readCString();
-    const count = reader.readInt16();
-    if (count < 0) {
-      throw new PostgresProtocolError('Invalid Parse parameter type count');
-    }
+    const count = reader.readUInt16();
     const parameterTypes: number[] = [];
     for (let index = 0; index < count; index += 1) {
       parameterTypes.push(reader.readUInt32());
@@ -671,23 +936,17 @@ export class PostgresConnection {
     if (name.length > 0 && this.statements.has(name)) {
       throw new PostgresError('Prepared statement already exists', { code: '42P05' });
     }
+    if (name.length === 0) {
+      this.statements.delete(name);
+    }
     const statement: PreparedStatement = { query, parameterTypes, description: undefined };
     await this.describeStatement(statement);
-    const replacedStatement = name.length === 0 ? this.statements.get('') : undefined;
     this.statements.set(name, statement);
-    if (name.length === 0) {
-      for (const [portalName, portal] of this.portals) {
-        if (portal.statement === replacedStatement) {
-          this.portals.delete(portalName);
-          await closePortal(portal);
-        }
-      }
-    }
     await this.send(encodeBackendMessage('1'));
   }
 
   private async handleBind(body: Buffer): Promise<void> {
-    const reader = new BufferReader(body);
+    const reader = new BufferReader(body, this.wireCodec);
     const portalName = reader.readCString();
     const statementName = reader.readCString();
     const statement = this.statements.get(statementName);
@@ -695,10 +954,7 @@ export class PostgresConnection {
       throw new PostgresError('Prepared statement does not exist', { code: '26000' });
     }
     const parameterFormats = readFormatCodes(reader);
-    const parameterCount = reader.readInt16();
-    if (parameterCount < 0) {
-      throw new PostgresProtocolError('Invalid Bind parameter count');
-    }
+    const parameterCount = reader.readUInt16();
     const parameterValues: (Buffer | null)[] = [];
     for (let index = 0; index < parameterCount; index += 1) {
       const length = reader.readInt32();
@@ -739,6 +995,7 @@ export class PostgresConnection {
       rows: undefined,
       pendingRow: undefined,
       complete: false,
+      copyStarted: false,
       queryController: undefined,
     };
     this.portals.set(portalName, portal);
@@ -746,7 +1003,7 @@ export class PostgresConnection {
   }
 
   private async handleDescribe(body: Buffer): Promise<void> {
-    const reader = new BufferReader(body);
+    const reader = new BufferReader(body, this.wireCodec);
     const target = reader.readBytes(1).toString('ascii');
     const name = reader.readCString();
     reader.assertDone();
@@ -760,7 +1017,7 @@ export class PostgresConnection {
       if (description.columns === undefined) {
         await this.send(encodeBackendMessage('n'));
       } else {
-        await this.send(encodeRowDescription(description.columns, []));
+        await this.send(encodeRowDescription(description.columns, [], this.wireCodec));
       }
       return;
     }
@@ -769,11 +1026,20 @@ export class PostgresConnection {
       if (portal === undefined) {
         throw new PostgresError('Portal does not exist', { code: '34000' });
       }
-      const description = await this.describePortal(portal);
+      let description: QueryDescription;
+      try {
+        description = await this.describePortal(portal);
+      } catch (cause) {
+        if (portal.queryController?.signal.aborted === true) {
+          this.portals.delete(name);
+          await closePortal(portal, false);
+        }
+        throw cause;
+      }
       if (description.columns === undefined) {
         await this.send(encodeBackendMessage('n'));
       } else {
-        await this.send(encodeRowDescription(description.columns, portal.resultFormats));
+        await this.send(encodeRowDescription(description.columns, portal.resultFormats, this.wireCodec));
       }
       portal.descriptionSent = true;
       return;
@@ -782,7 +1048,7 @@ export class PostgresConnection {
   }
 
   private async handleExecute(body: Buffer): Promise<void> {
-    const reader = new BufferReader(body);
+    const reader = new BufferReader(body, this.wireCodec);
     const portalName = reader.readCString();
     const maxRows = reader.readInt32();
     reader.assertDone();
@@ -793,8 +1059,13 @@ export class PostgresConnection {
     if (portal === undefined) {
       throw new PostgresError('Portal does not exist', { code: '34000' });
     }
+    if (portal.statement.query.trim().length === 0) {
+      portal.complete = true;
+      await this.send(encodeBackendMessage('I'));
+      return;
+    }
     if (portal.complete) {
-      if (portal.result === undefined) {
+      if (portal.result === undefined || isCopyResult(portal.result)) {
         throw new PostgresError('Portal has no execution result');
       }
       await this.sendCommandComplete(commandTagForResult(portal.result));
@@ -804,7 +1075,23 @@ export class PostgresConnection {
       await this.withQuerySignal(async (signal) => {
         if (portal.result === undefined) {
           const result = await this.loadPortalResult(portal, signal);
-          this.assertPortalResultMatchesDescription(portal, result);
+          if (!isCopyResult(result)) {
+            this.assertPortalResultMatchesDescription(portal, result);
+          }
+        }
+        if (portal.result !== undefined && isCopyResult(portal.result)) {
+          const copy = portal.result;
+          if (portal.description?.columns !== undefined) {
+            throw new PostgresError('COPY cannot return described result columns');
+          }
+          portal.copyStarted = true;
+          const commandTag = await this.writeCopy(copy, signal);
+          portal.result = { commandTag, ...(copy.transactionStatus === undefined ? {} : { transactionStatus: copy.transactionStatus }) };
+          portal.complete = true;
+          if (copy.transactionStatus !== undefined) {
+            await this.updateTransactionStatus(copy.transactionStatus);
+          }
+          return;
         }
         await this.writePortalRows(portal, maxRows, signal);
         if (portal.result?.transactionStatus !== undefined) {
@@ -814,31 +1101,22 @@ export class PostgresConnection {
     } catch (cause) {
       const error = toError(cause);
       if (error instanceof PostgresError && error.code === '57014') {
-        portal.complete = true;
-        await closePortal(portal);
+        this.portals.delete(portalName);
+        await closePortal(portal, false);
       }
       throw cause;
     }
   }
 
   private async handleClose(body: Buffer): Promise<void> {
-    const reader = new BufferReader(body);
+    const reader = new BufferReader(body, this.wireCodec);
     const target = reader.readBytes(1).toString('ascii');
     const name = reader.readCString();
     reader.assertDone();
     if (target === 'S') {
-      const statement = this.statements.get(name);
-      if (statement === undefined) {
-        throw new PostgresError('Prepared statement does not exist', { code: '26000' });
-      }
-      this.statements.delete(name);
+      await this.closeStatementByName(name);
     } else if (target === 'P') {
-      const portal = this.portals.get(name);
-      if (portal === undefined) {
-        throw new PostgresError('Portal does not exist', { code: '34000' });
-      }
-      this.portals.delete(name);
-      await closePortal(portal);
+      await this.closePortalByName(name);
     } else {
       throw new PostgresProtocolError('Close target must be a statement or portal');
     }
@@ -847,6 +1125,10 @@ export class PostgresConnection {
 
   private async describeStatement(statement: PreparedStatement): Promise<QueryDescription> {
     if (statement.description !== undefined) {
+      return statement.description;
+    }
+    if (statement.query.trim().length === 0) {
+      statement.description = { parameterTypes: statement.parameterTypes };
       return statement.description;
     }
     const described = await this.options.describe?.({
@@ -860,6 +1142,9 @@ export class PostgresConnection {
   }
 
   private async describePortal(portal: Portal): Promise<QueryDescription> {
+    if (portal.statement.query.trim().length === 0) {
+      return portal.description ?? await this.describeStatement(portal.statement);
+    }
     if (portal.description?.columns !== undefined) {
       return portal.description;
     }
@@ -874,7 +1159,7 @@ export class PostgresConnection {
       (signal) => this.loadPortalResult(portal, signal),
       queryController,
     );
-    const inferredDescription: QueryDescription = result.columns === undefined
+    const inferredDescription: QueryDescription = isCopyResult(result) || result.columns === undefined
       ? { parameterTypes: description.parameterTypes }
       : { parameterTypes: description.parameterTypes, columns: result.columns };
     portal.description = inferredDescription;
@@ -884,7 +1169,7 @@ export class PostgresConnection {
     return inferredDescription;
   }
 
-  private async loadPortalResult(portal: Portal, signal: AbortSignal): Promise<QueryResult> {
+  private async loadPortalResult(portal: Portal, signal: AbortSignal): Promise<ServerQueryResult> {
     if (portal.result !== undefined) {
       return portal.result;
     }
@@ -893,17 +1178,31 @@ export class PostgresConnection {
       context: this.requireContext(),
       signal,
     });
-    const results = Array.isArray(output) ? output as readonly QueryResult[] : [output as QueryResult];
+    const results = Array.isArray(output) ? output as readonly ServerQueryResult[] : [output as ServerQueryResult];
+    if (signal.aborted) {
+      await Promise.all(results.map((result) => disposeUnconsumedResult(result)));
+      throw new PostgresError('Query canceled', { code: '57014' });
+    }
     if (results.length !== 1) {
+      await Promise.all(results.map((result) => disposeUnconsumedResult(result)));
       throw new PostgresError('An extended-query portal must produce one result set', { code: '0A000' });
     }
     const result = results[0];
     if (result === undefined) {
       throw new PostgresError('Query handler returned no result');
     }
-    commandTagForResult(result);
+    if (!isCopyResult(result)) {
+      try {
+        commandTagForResult(result);
+      } catch (cause) {
+        await disposeUnconsumedResult(result);
+        throw cause;
+      }
+    }
     portal.result = result;
-    portal.rows = createRowIterator(result.rows);
+    if (!isCopyResult(result)) {
+      portal.rows = createRowIterator(result.rows);
+    }
     return result;
   }
 
@@ -934,12 +1233,12 @@ export class PostgresConnection {
   private async writePortalRows(portal: Portal, maxRows: number, signal: AbortSignal): Promise<void> {
     const result = portal.result;
     const rows = portal.rows;
-    if (result === undefined || rows === undefined) {
+    if (result === undefined || isCopyResult(result) || rows === undefined) {
       throw new PostgresError('Portal has no execution result');
     }
     const columnCount = result.columns?.length ?? 0;
     const formats = result.columns === undefined ? [] : expandFormats(portal.resultFormats, columnCount);
-    const batch = new OutputBatch((data) => this.send(data, signal));
+    const batch = new OutputBatch((data) => this.send(data, signal), this.wireCodec);
     let sent = 0;
     try {
       while (maxRows === 0 || sent < maxRows) {
@@ -949,7 +1248,7 @@ export class PostgresConnection {
           portal.complete = true;
           const appendComplete = batch.appendMessage(encodeBackendMessage(
             'C',
-            new BufferWriter().writeCString(commandTagForResult(result)).toBuffer(),
+            new BufferWriter(this.wireCodec).writeCString(commandTagForResult(result)).toBuffer(),
           ));
           if (appendComplete !== undefined) {
             await appendComplete;
@@ -985,13 +1284,181 @@ export class PostgresConnection {
     }
   }
 
+  private async writeCopy(result: CopyInResult | CopyOutResult | CopyBothResult, signal: AbortSignal): Promise<string> {
+    if (result.copy === 'both') {
+      return this.writeCopyBoth(result, signal);
+    }
+    if (result.copy === 'in') {
+      let finished = false;
+      try {
+        const response = encodeCopyResponse('G', result);
+        this.discardCopyInput = true;
+        await this.send(response, signal);
+        let commandTag: string;
+        for (;;) {
+          const message = await this.readFrontendMessage(this.maxMessageBytes, signal);
+          if (message.type === 'd') {
+            await waitForAbort(Promise.resolve().then(() => result.write(message.body, signal)), signal);
+          } else if (message.type === 'c') {
+            this.assertEmptyBody(message.body);
+            this.discardCopyInput = false;
+            commandTag = await waitForAbort(Promise.resolve().then(() => {
+              const completion = result.finish(signal);
+              if (typeof completion === 'string') {
+                finished = true;
+                return completion;
+              }
+              return Promise.resolve(completion).then((tag) => {
+                finished = true;
+                return tag;
+              });
+            }), signal);
+            break;
+          } else if (message.type === 'f') {
+            this.discardCopyInput = false;
+            const reader = new BufferReader(message.body, this.wireCodec);
+            const reason = reader.readCString();
+            reader.assertDone();
+            throw new PostgresError('COPY from stdin failed: ' + reason, { code: '57014' });
+          } else if (message.type === 'S' || message.type === 'H') {
+            this.assertEmptyBody(message.body);
+          } else {
+            throw new PostgresError('Unexpected frontend message during COPY IN: ' + message.type, { code: '08P01' });
+          }
+        }
+        validateCopyTag(commandTag);
+        await this.sendCommandComplete(commandTag, signal);
+        return commandTag;
+      } catch (cause) {
+        if (!finished) {
+          try {
+            const aborting = Promise.resolve(result.abort?.(toError(cause)));
+            if (signal.aborted) {
+              void aborting.catch((abortCause: unknown) => this.callbacks.reportError(toError(abortCause), this.context));
+            } else {
+              await aborting;
+            }
+          } catch (abortCause) {
+            this.callbacks.reportError(toError(abortCause), this.context);
+          }
+        }
+        throw cause;
+      }
+    }
+
+    const source = result.source;
+    const iterator = Symbol.asyncIterator in Object(source)
+      ? (source as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
+      : (source as Iterable<Uint8Array>)[Symbol.iterator]();
+    let done = false;
+    try {
+      validateCopyTag(result.commandTag);
+      await this.send(encodeCopyResponse('H', result), signal);
+      for (;;) {
+        const next = await waitForAbort(Promise.resolve(iterator.next()), signal);
+        if (next.done) {
+          done = true;
+          break;
+        }
+        if (!(next.value instanceof Uint8Array)) {
+          throw new TypeError('COPY output chunks must be Uint8Array values');
+        }
+        const bytes = Buffer.from(next.value.buffer, next.value.byteOffset, next.value.byteLength);
+        const limit = this.maxMessageBytes - 4;
+        for (let offset = 0; offset < bytes.length; offset += limit) {
+          await this.send(encodeBackendMessage('d', bytes.subarray(offset, offset + limit)), signal);
+        }
+      }
+      await this.send(encodeBackendMessage('c'), signal);
+      await this.sendCommandComplete(result.commandTag, signal);
+      return result.commandTag;
+    } finally {
+      if (!done && iterator.return !== undefined) {
+        const closing = Promise.resolve().then(() => iterator.return?.());
+        if (signal.aborted) {
+          void closing.catch(() => undefined);
+        } else {
+          await closing.catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  private async writeCopyBoth(result: CopyBothResult, signal: AbortSignal): Promise<string> {
+    let inputEnded = false;
+    let outputEnded = false;
+    let pendingRead: Promise<Buffer | null> | undefined;
+    const read = (): Promise<Buffer | null> => {
+      if (inputEnded) return Promise.resolve(null);
+      if (pendingRead !== undefined) return Promise.reject(new PostgresError('COPY already has an active read', { code: '55000' }));
+      const operation = (async (): Promise<Buffer | null> => {
+        for (;;) {
+          const message = await this.readFrontendMessage(this.maxMessageBytes, signal);
+          if (message.type === 'd') return message.body;
+          if (message.type === 'c') {
+            this.assertEmptyBody(message.body);
+            inputEnded = true;
+            this.discardCopyInput = false;
+            return null;
+          }
+          if (message.type === 'f') {
+            inputEnded = true;
+            this.discardCopyInput = false;
+            const reader = new BufferReader(message.body, this.wireCodec);
+            const reason = reader.readCString();
+            reader.assertDone();
+            throw new PostgresError('COPY failed: ' + reason, { code: '57014' });
+          }
+          if (message.type === 'S' || message.type === 'H') {
+            this.assertEmptyBody(message.body);
+          } else {
+            throw new PostgresError('Unexpected frontend message during COPY BOTH: ' + message.type, { code: '08P01' });
+          }
+        }
+      })();
+      pendingRead = operation;
+      void operation.then(() => { pendingRead = undefined; }, () => { pendingRead = undefined; });
+      return operation;
+    };
+    const channel: CopyBothChannel = {
+      read: () => outputEnded
+        ? Promise.reject(new PostgresError('COPY output has ended', { code: '55000' }))
+        : read(),
+      write: async (chunk) => {
+        if (outputEnded) throw new PostgresError('COPY output has ended', { code: '55000' });
+        if (!(chunk instanceof Uint8Array)) throw new TypeError('COPY chunks must be Uint8Array values');
+        const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        if (bytes.length > this.maxMessageBytes - 4) {
+          throw new PostgresError('COPY BOTH message exceeds the configured size limit', { code: '54000' });
+        }
+        await this.send(encodeBackendMessage('d', bytes), signal);
+      },
+    };
+    try {
+      this.discardCopyInput = true;
+      await this.send(encodeCopyResponse('W', result), signal);
+      const tag = await waitForAbort(Promise.resolve().then(() => result.run(channel, signal)), signal);
+      if (typeof tag !== 'string' || tag.length === 0 || tag.includes('\0')) {
+        throw new PostgresError('COPY BOTH must return a command tag', { code: '22023' });
+      }
+      outputEnded = true;
+      await this.send(encodeBackendMessage('c'), signal);
+      if (pendingRead !== undefined) await pendingRead;
+      while (!inputEnded) await read();
+      await this.sendCommandComplete(tag, signal);
+      return tag;
+    } finally {
+      outputEnded = true;
+    }
+  }
+
   private async writeResult(result: QueryResult, formats: readonly WireFormat[], signal: AbortSignal): Promise<void> {
     const commandTag = commandTagForResult(result);
     const columns = result.columns;
     if (columns !== undefined) {
-      await this.send(encodeRowDescription(columns, formats), signal);
+      await this.send(encodeRowDescription(columns, formats, this.wireCodec), signal);
     }
-    const batch = new OutputBatch((data) => this.send(data, signal));
+    const batch = new OutputBatch((data) => this.send(data, signal), this.wireCodec);
     let finished = false;
     try {
       const columnCount = columns?.length ?? 0;
@@ -1029,7 +1496,7 @@ export class PostgresConnection {
           }
         } finally {
           if (!finished) {
-            await closeIterator(iterator);
+            await closeIterator(iterator, !signal.aborted);
           }
         }
       }
@@ -1037,7 +1504,7 @@ export class PostgresConnection {
       await batch.flush()?.catch(() => undefined);
       throw cause;
     }
-    const appendComplete = batch.appendMessage(encodeBackendMessage('C', new BufferWriter().writeCString(commandTag).toBuffer()));
+    const appendComplete = batch.appendMessage(encodeBackendMessage('C', new BufferWriter(this.wireCodec).writeCString(commandTag).toBuffer()));
     if (appendComplete !== undefined) {
       await appendComplete;
     }
@@ -1063,6 +1530,19 @@ export class PostgresConnection {
     const portal = this.portals.get(name);
     this.portals.delete(name);
     await closePortal(portal);
+  }
+
+  private async closeStatementByName(name: string): Promise<void> {
+    const statement = this.statements.get(name);
+    if (statement === undefined) {
+      return;
+    }
+    this.statements.delete(name);
+    for (const [portalName, portal] of this.portals) {
+      if (portal.statement === statement) {
+        await this.closePortalByName(portalName);
+      }
+    }
   }
 
   private async closeAllPortals(): Promise<void> {
@@ -1091,7 +1571,25 @@ export class PostgresConnection {
     }
   }
 
-  private async readFrontendMessage(maxBytes = this.maxMessageBytes): Promise<FrontendMessage> {
+  private async readFrontendMessage(maxBytes = this.maxMessageBytes, signal?: AbortSignal): Promise<FrontendMessage> {
+    if (signal?.aborted === true) {
+      throw new Error('Aborted');
+    }
+    const pending = this.pendingFrontendMessage ??= this.readFrontendMessageFromStream(maxBytes);
+    try {
+      const message = await (signal === undefined ? pending : waitForAbort(pending, signal));
+      this.pendingFrontendMessage = undefined;
+      return message;
+    } catch (cause) {
+      // Keep an interrupted read for the message loop to consume after cancellation.
+      if (!signal?.aborted) {
+        this.pendingFrontendMessage = undefined;
+      }
+      throw cause;
+    }
+  }
+
+  private async readFrontendMessageFromStream(maxBytes: number): Promise<FrontendMessage> {
     const header = await this.reader.readExactly(5);
     const type = header.toString('ascii', 0, 1);
     const length = header.readUInt32BE(1);
@@ -1122,7 +1620,7 @@ export class PostgresConnection {
   }
 
   private async sendCommandComplete(tag: string, signal?: AbortSignal): Promise<void> {
-    await this.send(encodeBackendMessage('C', new BufferWriter().writeCString(tag).toBuffer()), signal);
+    await this.send(encodeBackendMessage('C', new BufferWriter(this.wireCodec).writeCString(tag).toBuffer()), signal);
   }
 
   private async sendReadyForQuery(): Promise<void> {
@@ -1138,6 +1636,26 @@ export class PostgresConnection {
     await (signal === undefined ? write : waitForAbort(write, signal));
   }
 
+  private async setClientEncoding(name: string): Promise<void> {
+    if (this.sessionState === 'closed') throw new PostgresError('PostgreSQL session is closed', { code: '08003' });
+    const encoding = getPostgresTextCodec(name);
+    if (encoding.name === this.textCodec.name) return;
+    const status = encodeParameterStatus('client_encoding', encoding.name, encoding);
+    this.textCodec = encoding;
+    await this.sendAsyncMessage(status);
+  }
+
+  private async sendAsyncMessage(data: Buffer): Promise<void> {
+    if (this.sessionState === 'closed') {
+      throw new PostgresError('PostgreSQL session is closed', { code: '08003' });
+    }
+    if (this.sessionState === 'starting') {
+      this.startupMessages.push(data);
+      return;
+    }
+    await this.send(data);
+  }
+
   private async writeRaw(data: Buffer): Promise<void> {
     await writeStream(this.socket, data);
   }
@@ -1150,11 +1668,34 @@ export class PostgresConnection {
   }
 }
 
-function readFormatCodes(reader: BufferReader): WireFormat[] {
-  const count = reader.readInt16();
-  if (count < 0) {
-    throw new PostgresProtocolError('Invalid format code count');
+function isCopyResult(result: ServerQueryResult): result is CopyInResult | CopyOutResult | CopyBothResult {
+  return 'copy' in result;
+}
+
+function encodeCopyResponse(type: 'G' | 'H' | 'W', format: CopyFormat): Buffer {
+  const overall = format.overallFormat ?? 0;
+  const columns = format.columnFormats ?? [];
+  if ((overall !== 0 && overall !== 1) || columns.length > 0xffff) {
+    throw new PostgresError('Invalid COPY format', { code: '22023' });
   }
+  const writer = new BufferWriter().writeBytes(Buffer.from([overall])).writeUInt16(columns.length);
+  for (const column of columns) {
+    if ((column !== 0 && column !== 1) || (overall === 0 && column !== 0)) {
+      throw new PostgresError('Invalid COPY column format', { code: '22023' });
+    }
+    writer.writeInt16(column);
+  }
+  return encodeBackendMessage(type, writer.toBuffer());
+}
+
+function validateCopyTag(tag: string): void {
+  if (!/^COPY(?: [0-9]+)?$/.test(tag)) {
+    throw new PostgresError('COPY must return a COPY command tag', { code: '22023' });
+  }
+}
+
+function readFormatCodes(reader: BufferReader): WireFormat[] {
+  const count = reader.readUInt16();
   const formats: WireFormat[] = [];
   for (let index = 0; index < count; index += 1) {
     const format = reader.readInt16();
@@ -1184,11 +1725,6 @@ function authFailure(cause: unknown): PostgresError {
     severity: 'FATAL',
     detail: error.message,
   });
-}
-
-function isUtf8Encoding(encoding: string): boolean {
-  const normalized = encoding.toLowerCase().replace(/[-_]/g, '');
-  return normalized === 'utf8' || normalized === 'unicode';
 }
 
 function toError(cause: unknown): Error {
@@ -1233,14 +1769,52 @@ function emptyRows(): AsyncIterator<QueryRow> {
   return { next: async () => ({ done: true, value: undefined }) };
 }
 
-async function closePortal(portal: Portal | undefined): Promise<void> {
-  await closeIterator(portal?.rows);
+async function closePortal(portal: Portal | undefined, wait = true): Promise<void> {
+  if (portal === undefined) return;
+  const rows = portal.rows;
+  const result = portal.result;
+  portal.rows = undefined;
+  portal.result = undefined;
+  await closeIterator(rows, wait);
+  if (!portal.copyStarted && result !== undefined && isCopyResult(result)) {
+    await disposeUnconsumedResult(result, wait);
+  }
 }
 
-async function closeIterator(rows: AsyncIterator<QueryRow> | undefined): Promise<void> {
+async function disposeUnconsumedResult(result: ServerQueryResult, wait = true): Promise<void> {
+  if (isCopyResult(result)) {
+    if (result.copy === 'in') {
+      try {
+        const closing = Promise.resolve(result.abort?.(new PostgresError('COPY result closed', { code: '57014' })));
+        if (wait) await closing;
+        else void closing.catch(() => undefined);
+      } catch {
+        return;
+      }
+    } else if (result.copy === 'out') {
+      const source = result.source;
+      try {
+        const iterator = Symbol.asyncIterator in Object(source)
+          ? (source as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
+          : (source as Iterable<Uint8Array>)[Symbol.iterator]();
+        const closing = Promise.resolve(iterator.return?.());
+        if (wait) await closing;
+        else void closing.catch(() => undefined);
+      } catch {
+        return;
+      }
+    }
+  } else if (result.rows !== undefined && !Array.isArray(result.rows)) {
+    await closeIterator(createRowIterator(result.rows), wait);
+  }
+}
+
+async function closeIterator(rows: AsyncIterator<QueryRow> | undefined, wait = true): Promise<void> {
   if (rows?.return !== undefined) {
     try {
-      await rows.return();
+      const closing = Promise.resolve(rows.return());
+      if (wait) await closing;
+      else void closing.catch(() => undefined);
     } catch {
       return;
     }
@@ -1249,6 +1823,7 @@ async function closeIterator(rows: AsyncIterator<QueryRow> | undefined): Promise
 
 function waitForAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
+    void operation.catch(() => undefined);
     return Promise.reject(new Error('Aborted'));
   }
   return new Promise<T>((resolve, reject) => {

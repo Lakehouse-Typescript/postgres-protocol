@@ -1,4 +1,6 @@
 export { PostgresError, PostgresProtocolError } from './errors.js';
+export type { PostgresErrorOptions } from './errors.js';
+export { getPostgresTextCodec, type PostgresTextCodec } from './text-encoding.js';
 export * from './auth.js';
 export * from './output.js';
 export { PostgresPreparedStatement, PostgresProtocolClient } from './client.js';
@@ -7,6 +9,12 @@ export { createPostgresProtocolServer, PostgresProtocolServer } from './server.j
 export * from './replication/index.js';
 export type {
   AuthenticationConfig,
+  OAuthTokenRequest,
+  GssStepResult,
+  GssSecurityContext,
+  GssClientRequest,
+  GssEncryptionContext,
+  GssProtectedMessage,
   BoundParameter,
   ClientCopyResponse,
   ClientCopyResult,
@@ -16,8 +24,16 @@ export type {
   ClientQueryStreamRow,
   ClientQuerySummary,
   ClientResultColumn,
+  CopyFormat,
+  CopyBothChannel,
+  CopyBothResult,
+  CopyInResult,
+  CopyOutResult,
   DescribeInput,
   FieldValue,
+  FunctionCallExecution,
+  FunctionCallInput,
+  FunctionCallParameter,
   HotStandbyFeedback,
   PostgresProtocolServerOptions,
   PostgresProtocolClientOptions,
@@ -34,6 +50,7 @@ export type {
   QueryValue,
   ResultColumn,
   ScramVerifier,
+  ServerQueryResult,
   SessionContext,
   PostgresLsn,
   PostgresNotification,

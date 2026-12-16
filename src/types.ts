@@ -1,5 +1,5 @@
 import type { ConnectionOptions, SecureContextOptions } from 'node:tls';
-import type { PostgresError } from './errors.js';
+import type { PostgresError, PostgresErrorOptions } from './errors.js';
 
 export type TransactionStatus = 'I' | 'T' | 'E';
 export type WireFormat = 0 | 1;
@@ -21,8 +21,61 @@ export interface ScramVerifier {
   readonly serverKey: Buffer;
 }
 
+export interface OAuthTokenRequest {
+  readonly user: string;
+  readonly discoveryUrl?: string;
+  readonly scope?: string;
+}
+
+export interface GssStepResult {
+  readonly token: Buffer;
+  readonly complete: boolean;
+}
+
+export interface GssSecurityContext {
+  readonly step: (input?: Buffer) => GssStepResult | Promise<GssStepResult>;
+  readonly dispose?: () => void | Promise<void>;
+}
+
+export interface GssClientRequest {
+  readonly host: string;
+  readonly service: string;
+  readonly mechanism: 'gss' | 'sspi';
+}
+
+export interface GssProtectedMessage {
+  readonly data: Buffer;
+  readonly confidential: boolean;
+}
+
+export interface GssEncryptionContext extends GssSecurityContext {
+  readonly maxPlaintextBytes: number;
+  readonly wrap: (data: Buffer) => GssProtectedMessage | Promise<GssProtectedMessage>;
+  readonly unwrap: (data: Buffer) => GssProtectedMessage | Promise<GssProtectedMessage>;
+}
+
 export type AuthenticationConfig =
   | { readonly mode: 'trust' }
+  | {
+      readonly mode: 'password';
+      readonly allowUnencrypted?: boolean;
+      readonly verifyPassword: (password: string, request: StartupRequest) => boolean | Promise<boolean>;
+    }
+  | {
+      readonly mode: 'md5';
+      readonly getVerifier: (request: StartupRequest) => string | null | Promise<string | null>;
+    }
+  | {
+      readonly mode: 'gss' | 'sspi';
+      readonly createContext: (request: StartupRequest) => GssSecurityContext | Promise<GssSecurityContext>;
+      readonly authorize: (context: GssSecurityContext, request: StartupRequest) => boolean | Promise<boolean>;
+    }
+  | {
+      readonly mode: 'oauth';
+      readonly discoveryUrl: string;
+      readonly scope: string;
+      readonly validateToken: (token: string, request: StartupRequest) => boolean | Promise<boolean>;
+    }
   | {
       readonly mode: 'scram-sha-256';
       readonly getVerifier: (request: StartupRequest) => ScramVerifier | null | Promise<ScramVerifier | null>;
@@ -35,6 +88,10 @@ export interface SessionContext {
   readonly processId: number;
   readonly secretKey: number;
   transactionStatus: TransactionStatus;
+  readonly clientEncoding: string;
+  readonly setClientEncoding: (encoding: string) => Promise<void>;
+  readonly sendNotification: (channel: string, payload?: string, processId?: number) => Promise<void>;
+  readonly sendNotice: (message: string, options?: PostgresErrorOptions) => Promise<void>;
 }
 
 export interface BoundParameter {
@@ -75,6 +132,37 @@ export type QueryResult =
       readonly transactionStatus?: TransactionStatus;
     };
 
+export interface CopyFormat {
+  readonly overallFormat?: WireFormat;
+  readonly columnFormats?: readonly WireFormat[];
+  readonly transactionStatus?: TransactionStatus;
+}
+
+export interface CopyInResult extends CopyFormat {
+  readonly copy: 'in';
+  readonly write: (chunk: Buffer, signal: AbortSignal) => void | Promise<void>;
+  readonly finish: (signal: AbortSignal) => string | Promise<string>;
+  readonly abort?: (error: Error) => void | Promise<void>;
+}
+
+export interface CopyOutResult extends CopyFormat {
+  readonly copy: 'out';
+  readonly source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+  readonly commandTag: string;
+}
+
+export interface CopyBothChannel {
+  readonly read: () => Promise<Buffer | null>;
+  readonly write: (chunk: Uint8Array) => Promise<void>;
+}
+
+export interface CopyBothResult extends CopyFormat {
+  readonly copy: 'both';
+  readonly run: (channel: CopyBothChannel, signal: AbortSignal) => string | Promise<string>;
+}
+
+export type ServerQueryResult = QueryResult | CopyInResult | CopyOutResult | CopyBothResult;
+
 export interface QueryDescription {
   readonly parameterTypes: readonly number[];
   readonly columns?: readonly ResultColumn[];
@@ -98,15 +186,36 @@ export interface DescribeInput {
   readonly context: SessionContext;
 }
 
+export interface FunctionCallParameter {
+  readonly value: Buffer | null;
+  readonly format: WireFormat;
+}
+
+export interface FunctionCallInput {
+  readonly functionOid: number;
+  readonly parameters: readonly FunctionCallParameter[];
+  readonly resultFormat: WireFormat;
+}
+
+export interface FunctionCallExecution {
+  readonly input: FunctionCallInput;
+  readonly context: SessionContext;
+  readonly signal: AbortSignal;
+}
+
 export interface PostgresProtocolServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly socketPath?: string;
   readonly authentication: AuthenticationConfig;
   readonly protocolVersion?: PostgresProtocolVersion;
-  readonly execute: (execution: QueryExecution) => QueryResult | readonly QueryResult[] | Promise<QueryResult | readonly QueryResult[]>;
+  readonly execute: (execution: QueryExecution) => ServerQueryResult | readonly ServerQueryResult[] | Promise<ServerQueryResult | readonly ServerQueryResult[]>;
   readonly describe?: (input: DescribeInput) => QueryDescription | Promise<QueryDescription>;
+  readonly executeFunction?: (execution: FunctionCallExecution) => Buffer | null | Promise<Buffer | null>;
   readonly tls?: SecureContextOptions;
+  readonly gssEncryption?: {
+    readonly createContext: () => GssEncryptionContext | Promise<GssEncryptionContext>;
+  };
   readonly requireTls?: boolean;
   readonly maxMessageBytes?: number;
   readonly maxBufferedBytes?: number;
@@ -131,9 +240,24 @@ export interface PostgresProtocolClientOptions {
   readonly user: string;
   readonly protocolVersion?: PostgresProtocolVersion;
   readonly password?: string;
+  readonly oauth?: {
+    readonly getToken: (request: OAuthTokenRequest) => string | null | Promise<string | null>;
+  };
+  readonly gss?: {
+    readonly service?: string;
+    readonly createContext: (request: GssClientRequest) => GssSecurityContext | Promise<GssSecurityContext>;
+  };
+  readonly gssEncryption?: {
+    readonly mode: 'require' | 'prefer';
+    readonly service?: string;
+    readonly createContext: (request: GssClientRequest) => GssEncryptionContext | Promise<GssEncryptionContext>;
+  };
   readonly database?: string;
   readonly applicationName?: string;
+  readonly clientEncoding?: string;
   readonly ssl?: PostgresProtocolSslMode;
+  readonly sslNegotiation?: 'postgres' | 'direct';
+  readonly channelBinding?: 'disable' | 'prefer' | 'require';
   readonly connectionTimeoutMs?: number;
   readonly maxMessageBytes?: number;
   readonly maxBufferedBytes?: number;
@@ -293,6 +417,7 @@ export type PgOutputReplicationEvent =
   | Exclude<ReplicationMessage, { readonly kind: 'xlogData' }>;
 
 export interface PgOutputDecoderOptions {
+  readonly encoding?: string;
   readonly protocolVersion?: 1 | 2 | 3 | 4;
   readonly streaming?: boolean | 'parallel';
   readonly twoPhase?: boolean;

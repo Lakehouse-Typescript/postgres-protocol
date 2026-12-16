@@ -1,35 +1,60 @@
 import { PostgresError } from '../errors.js';
 import type { QueryRow, QueryValue, ResultColumn, WireFormat } from '../types.js';
+import { type PostgresTextCodec, utf8Codec } from '../text-encoding.js';
 import { BufferReader, BufferWriter, encodeBackendMessage } from './codec.js';
 
-export function encodeErrorResponse(error: Error): Buffer {
+export function encodeErrorResponse(error: Error, type: 'E' | 'N' = 'E', encoding: PostgresTextCodec = utf8Codec): Buffer {
   const postgresError = error instanceof PostgresError
     ? error
     : new PostgresError(error.message || 'Internal server error');
-  const writer = new BufferWriter()
-    .writeBytes(Buffer.from('S'))
-    .writeCString(postgresError.severity)
-    .writeBytes(Buffer.from('V'))
-    .writeCString(postgresError.severity)
-    .writeBytes(Buffer.from('C'))
-    .writeCString(postgresError.code)
-    .writeBytes(Buffer.from('M'))
-    .writeCString(postgresError.message);
-  if (postgresError.detail !== undefined) {
-    writer.writeBytes(Buffer.from('D')).writeCString(postgresError.detail);
+  const writer = new BufferWriter(encoding);
+  for (const [code, value] of [
+    ['S', postgresError.severity], ['V', postgresError.severity],
+    ['C', postgresError.code], ['M', postgresError.message],
+  ] as const) {
+    writer.writeBytes(Buffer.from(code));
+    writeDiagnosticString(writer, value, encoding);
   }
-  if (postgresError.hint !== undefined) {
-    writer.writeBytes(Buffer.from('H')).writeCString(postgresError.hint);
-  }
-  if (postgresError.position !== undefined) {
-    writer.writeBytes(Buffer.from('P')).writeCString(String(postgresError.position));
+  const fields: readonly (readonly [string, string | number | undefined])[] = [
+    ['D', postgresError.detail], ['H', postgresError.hint], ['P', postgresError.position],
+    ['p', postgresError.internalPosition], ['q', postgresError.internalQuery], ['W', postgresError.where],
+    ['s', postgresError.schema], ['t', postgresError.table], ['c', postgresError.column],
+    ['d', postgresError.dataType], ['n', postgresError.constraint], ['F', postgresError.file],
+    ['L', postgresError.line], ['R', postgresError.routine],
+  ];
+  for (const [code, value] of fields) {
+    if (value !== undefined) {
+      writer.writeBytes(Buffer.from(code));
+      writeDiagnosticString(writer, String(value), encoding);
+    }
   }
   writer.writeBytes(Buffer.from([0]));
-  return encodeBackendMessage('E', writer.toBuffer());
+  return encodeBackendMessage(type, writer.toBuffer());
 }
 
-export function decodeErrorResponse(body: Buffer): PostgresError {
-  const reader = new BufferReader(body);
+function writeDiagnosticString(writer: BufferWriter, value: string, encoding: PostgresTextCodec): void {
+  let bytes: Buffer;
+  try {
+    bytes = encoding.encode(value.replaceAll('\0', '\\u{0}'));
+  } catch {
+    const escaped = Array.from(value, (char) => {
+      try {
+        if (char !== '\0') {
+          encoding.encode(char);
+          return char;
+        }
+      } catch {
+        // Keep diagnostics readable even when the session cannot encode a character.
+      }
+      return '\\u{' + char.codePointAt(0)!.toString(16) + '}';
+    }).join('');
+    bytes = encoding.encode(escaped);
+  }
+  writer.writeBytes(bytes).writeBytes(Buffer.from([0]));
+}
+
+export function decodeErrorResponse(body: Buffer, encoding: PostgresTextCodec = utf8Codec): PostgresError {
+  const reader = new BufferReader(body, encoding);
   const fields = new Map<string, string>();
   let terminated = false;
   while (reader.remaining > 0) {
@@ -90,15 +115,15 @@ function readIntegerField(fields: ReadonlyMap<string, string>, name: string): nu
   return Number.isSafeInteger(number) ? number : undefined;
 }
 
-export function encodeParameterStatus(name: string, value: string): Buffer {
-  return encodeBackendMessage('S', new BufferWriter().writeCString(name).writeCString(value).toBuffer());
+export function encodeParameterStatus(name: string, value: string, encoding: PostgresTextCodec = utf8Codec): Buffer {
+  return encodeBackendMessage('S', new BufferWriter(encoding).writeCString(name).writeCString(value).toBuffer());
 }
 
 export function encodeParameterDescription(parameterTypes: readonly number[]): Buffer {
-  if (parameterTypes.length > 0x7fff) {
+  if (parameterTypes.length > 0xffff) {
     throw new PostgresError('Too many query parameters', { code: '54000' });
   }
-  const writer = new BufferWriter().writeInt16(parameterTypes.length);
+  const writer = new BufferWriter().writeUInt16(parameterTypes.length);
   for (const typeOid of parameterTypes) {
     writer.writeUInt32(typeOid);
   }
@@ -118,12 +143,12 @@ export function expandFormats(formats: readonly WireFormat[], count: number): Wi
   return [...formats];
 }
 
-export function encodeRowDescription(columns: readonly ResultColumn[], formats: readonly WireFormat[]): Buffer {
+export function encodeRowDescription(columns: readonly ResultColumn[], formats: readonly WireFormat[], encoding: PostgresTextCodec = utf8Codec): Buffer {
   const expanded = expandFormats(formats, columns.length);
-  if (columns.length > 0x7fff) {
+  if (columns.length > 0xffff) {
     throw new PostgresError('Too many result columns', { code: '54000' });
   }
-  const writer = new BufferWriter().writeInt16(columns.length);
+  const writer = new BufferWriter(encoding).writeUInt16(columns.length);
   columns.forEach((column, index) => {
     writer
       .writeCString(column.name)
@@ -137,21 +162,21 @@ export function encodeRowDescription(columns: readonly ResultColumn[], formats: 
   return encodeBackendMessage('T', writer.toBuffer());
 }
 
-export function encodeDataRow(row: QueryRow, columnCount: number, formats: readonly WireFormat[]): Buffer {
-  const messageLength = dataRowMessageLength(row, columnCount, formats);
+export function encodeDataRow(row: QueryRow, columnCount: number, formats: readonly WireFormat[], encoding: PostgresTextCodec = utf8Codec): Buffer {
+  const messageLength = dataRowMessageLength(row, columnCount, formats, encoding);
   const message = Buffer.allocUnsafe(messageLength);
-  encodeDataRowInto(message, 0, row, columnCount, formats, messageLength);
+  encodeDataRowInto(message, 0, row, columnCount, formats, messageLength, encoding);
   return message;
 }
 
-export function dataRowMessageLength(row: QueryRow, columnCount: number, formats: readonly WireFormat[]): number {
+export function dataRowMessageLength(row: QueryRow, columnCount: number, formats: readonly WireFormat[], encoding: PostgresTextCodec = utf8Codec): number {
   if (row.length !== columnCount) {
     throw new PostgresError('Query row does not match its result description');
   }
   if (formats.length !== 0 && formats.length !== 1 && formats.length !== columnCount) {
     expandFormats(formats, columnCount);
   }
-  if (row.length > 0x7fff) {
+  if (row.length > 0xffff) {
     throw new PostgresError('Too many values in a result row', { code: '54000' });
   }
   let messageLength = 7;
@@ -165,7 +190,7 @@ export function dataRowMessageLength(row: QueryRow, columnCount: number, formats
       continue;
     }
     const field = encodedField(value, formatAt(formats, index));
-    messageLength += 4 + encodedFieldLength(field);
+    messageLength += 4 + encodedFieldLength(field, encoding);
   }
   return messageLength;
 }
@@ -176,14 +201,16 @@ export function encodeDataRowInto(
   row: QueryRow,
   columnCount: number,
   formats: readonly WireFormat[],
-  messageLength = dataRowMessageLength(row, columnCount, formats),
+  messageLength: number | undefined = undefined,
+  encoding: PostgresTextCodec = utf8Codec,
 ): number {
+  messageLength ??= dataRowMessageLength(row, columnCount, formats, encoding);
   if (!Number.isSafeInteger(offset) || offset < 0 || target.length - offset < messageLength) {
     throw new RangeError('DataRow target buffer is too small');
   }
   target.writeUInt8('D'.charCodeAt(0), offset);
   target.writeInt32BE(messageLength - 1, offset + 1);
-  target.writeInt16BE(row.length, offset + 5);
+  target.writeUInt16BE(row.length, offset + 5);
   let cursor = offset + 7;
   for (let index = 0; index < row.length; index += 1) {
     const value = row[index];
@@ -196,10 +223,10 @@ export function encodeDataRowInto(
       continue;
     }
     const field = encodedField(value, formatAt(formats, index));
-    const length = encodedFieldLength(field);
+    const length = encodedFieldLength(field, encoding);
     target.writeInt32BE(length, cursor);
     cursor += 4;
-    cursor += writeEncodedField(target, cursor, field);
+    cursor += writeEncodedField(target, cursor, field, encoding);
   }
   return messageLength;
 }
@@ -231,13 +258,16 @@ function encodedField(value: Exclude<QueryValue, null>, format: WireFormat): str
   return value.text;
 }
 
-function encodedFieldLength(value: string | Buffer): number {
-  return typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : value.length;
+function encodedFieldLength(value: string | Buffer, encoding: PostgresTextCodec): number {
+  return typeof value === 'string' ? encoding.name === 'UTF8' ? Buffer.byteLength(value, 'utf8') : encoding.encode(value).length : value.length;
 }
 
-function writeEncodedField(message: Buffer, offset: number, value: string | Buffer): number {
+function writeEncodedField(message: Buffer, offset: number, value: string | Buffer, encoding: PostgresTextCodec): number {
   if (typeof value === 'string') {
-    return message.write(value, offset, 'utf8');
+    if (encoding.name === 'UTF8') return message.write(value, offset, 'utf8');
+    const bytes = encoding.encode(value);
+    bytes.copy(message, offset);
+    return bytes.length;
   }
   value.copy(message, offset);
   return value.length;

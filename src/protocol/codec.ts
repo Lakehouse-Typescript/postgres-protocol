@@ -1,9 +1,10 @@
 import { PostgresProtocolError } from '../errors.js';
+import { type PostgresTextCodec, utf8Codec } from '../text-encoding.js';
 
 export class BufferReader {
   private offset = 0;
 
-  constructor(private readonly buffer: Buffer) {}
+  constructor(private readonly buffer: Buffer, private readonly encoding: PostgresTextCodec = utf8Codec) {}
 
   get remaining(): number {
     return this.buffer.length - this.offset;
@@ -12,6 +13,13 @@ export class BufferReader {
   readInt16(): number {
     this.require(2);
     const value = this.buffer.readInt16BE(this.offset);
+    this.offset += 2;
+    return value;
+  }
+
+  readUInt16(): number {
+    this.require(2);
+    const value = this.buffer.readUInt16BE(this.offset);
     this.offset += 2;
     return value;
   }
@@ -50,7 +58,7 @@ export class BufferReader {
     if (end < 0) {
       throw new PostgresProtocolError('Missing string terminator');
     }
-    const value = this.buffer.toString('utf8', this.offset, end);
+    const value = this.encoding.decode(this.buffer.subarray(this.offset, end));
     this.offset = end + 1;
     return value;
   }
@@ -72,9 +80,17 @@ export class BufferWriter {
   private readonly chunks: Buffer[] = [];
   private length = 0;
 
+  constructor(private readonly encoding: PostgresTextCodec = utf8Codec) {}
+
   writeInt16(value: number): this {
     const chunk = Buffer.allocUnsafe(2);
     chunk.writeInt16BE(value);
+    return this.append(chunk);
+  }
+
+  writeUInt16(value: number): this {
+    const chunk = Buffer.allocUnsafe(2);
+    chunk.writeUInt16BE(value);
     return this.append(chunk);
   }
 
@@ -98,7 +114,7 @@ export class BufferWriter {
     if (value.includes('\0')) {
       throw new TypeError('CString values cannot contain a zero byte');
     }
-    return this.append(Buffer.from(value + '\0', 'utf8'));
+    return this.append(this.encoding.encode(value + '\0'));
   }
 
   toBuffer(): Buffer {

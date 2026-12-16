@@ -24,9 +24,12 @@ export function createScramVerifier(
   };
 }
 
-export function createScramChallenge(verifier: ScramVerifier): ScramExchange {
+export function createScramChallenge(
+  verifier: ScramVerifier,
+  options: { readonly channelBinding?: Buffer; readonly supportsChannelBinding?: boolean } = {},
+): ScramExchange {
   const fakeNonce = randomBytes(18).toString('base64');
-  return new ScramExchange(verifier, fakeNonce);
+  return new ScramExchange(verifier, fakeNonce, options);
 }
 
 export class ScramExchange {
@@ -38,6 +41,7 @@ export class ScramExchange {
   constructor(
     private readonly verifier: ScramVerifier,
     private readonly serverNonce: string,
+    private readonly options: { readonly channelBinding?: Buffer; readonly supportsChannelBinding?: boolean } = {},
   ) {}
 
   receiveClientFirst(message: Buffer): Buffer {
@@ -46,7 +50,10 @@ export class ScramExchange {
     const secondComma = decoded.indexOf(',', firstComma + 1);
     const channelBindingFlag = decoded.slice(0, firstComma);
     const authzid = decoded.slice(firstComma + 1, secondComma);
-    if (firstComma < 1 || secondComma < 0 || (channelBindingFlag !== 'n' && channelBindingFlag !== 'y') || (authzid.length > 0 && !authzid.startsWith('a='))) {
+    const validFlag = this.options.channelBinding !== undefined
+      ? channelBindingFlag === 'p=tls-server-end-point'
+      : channelBindingFlag === 'n' || (channelBindingFlag === 'y' && this.options.supportsChannelBinding !== true);
+    if (firstComma < 1 || secondComma < 0 || !validFlag || (authzid.length > 0 && !authzid.startsWith('a='))) {
       throw new PostgresError('Invalid SCRAM client-first message', { code: '08P01', severity: 'FATAL' });
     }
     this.gs2Header = decoded.slice(0, secondComma + 1);
@@ -74,7 +81,8 @@ export class ScramExchange {
       throw new PostgresError('Invalid SCRAM client-final message', { code: '08P01', severity: 'FATAL' });
     }
     const bindingBytes = decodeBase64(channelBinding);
-    if (!bindingBytes.equals(encoder.encode(this.gs2Header))) {
+    const expectedBinding = Buffer.concat([Buffer.from(this.gs2Header), this.options.channelBinding ?? Buffer.alloc(0)]);
+    if (!bindingBytes.equals(expectedBinding)) {
       throw new PostgresError('Invalid SCRAM channel binding data', { code: '08P01', severity: 'FATAL' });
     }
     if (nonce !== this.clientNonce + this.serverNonce) {
@@ -105,6 +113,7 @@ export class ScramClientExchange {
   readonly initialResponse: Buffer;
   private readonly clientFirstBare: string;
   private readonly clientNonce: string;
+  private readonly channelBindingData: string;
   private expectedServerSignature: Buffer | undefined;
   private state: 'initial' | 'final' | 'complete' = 'initial';
 
@@ -112,6 +121,8 @@ export class ScramClientExchange {
     username: string,
     private readonly password: string,
     private readonly maxIterations = 10_000_000,
+    channelBinding?: Buffer,
+    supportsChannelBinding = false,
   ) {
     if (username.includes('\0')) {
       throw new TypeError('SCRAM usernames cannot contain a zero byte');
@@ -121,7 +132,9 @@ export class ScramClientExchange {
     }
     this.clientNonce = randomBytes(18).toString('base64');
     this.clientFirstBare = 'n=' + escapeSaslName(username) + ',r=' + this.clientNonce;
-    this.initialResponse = Buffer.from('n,,' + this.clientFirstBare, 'utf8');
+    const header = channelBinding !== undefined ? 'p=tls-server-end-point,,' : supportsChannelBinding ? 'y,,' : 'n,,';
+    this.channelBindingData = Buffer.concat([Buffer.from(header), channelBinding ?? Buffer.alloc(0)]).toString('base64');
+    this.initialResponse = Buffer.from(header + this.clientFirstBare, 'utf8');
   }
 
   async receiveServerFirst(message: Buffer): Promise<Buffer> {
@@ -153,7 +166,7 @@ export class ScramClientExchange {
     const saltedPassword = await deriveSaltedPassword(preparePassword(this.password), salt, iterations);
     const clientKey = hmac(saltedPassword, 'Client Key');
     const storedKey = createHash('sha256').update(clientKey).digest();
-    const clientFinalWithoutProof = 'c=biws,r=' + nonce;
+    const clientFinalWithoutProof = 'c=' + this.channelBindingData + ',r=' + nonce;
     const authMessage = this.clientFirstBare + ',' + serverFirst + ',' + clientFinalWithoutProof;
     const clientSignature = hmac(storedKey, authMessage);
     const proof = xor(clientKey, clientSignature).toString('base64');
