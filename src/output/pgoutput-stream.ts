@@ -10,8 +10,10 @@ export class PgOutputReplicationStream implements AsyncIterableIterator<PgOutput
   constructor(
     private readonly replication: PostgresReplicationStream,
     options: StartLogicalReplicationOptions,
+    encoding = 'UTF8',
   ) {
     const decoderOptions: PgOutputDecoderOptions = {
+      encoding,
       ...(options.protocolVersion === undefined ? {} : { protocolVersion: options.protocolVersion }),
       ...(options.streaming === undefined ? {} : { streaming: options.streaming }),
       ...(options.twoPhase === undefined ? {} : { twoPhase: options.twoPhase }),

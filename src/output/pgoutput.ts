@@ -1,5 +1,6 @@
 import { PostgresProtocolError } from '../errors.js';
 import { BufferReader } from '../protocol/codec.js';
+import { getPostgresTextCodec, type PostgresTextCodec } from '../text-encoding.js';
 import type {
   PgOutputColumn,
   PgOutputDecoderOptions,
@@ -37,6 +38,7 @@ export function mapPgOutputTuple(
 }
 
 export class PgOutputDecoder {
+  private readonly encoding: PostgresTextCodec;
   private readonly protocolVersion: 1 | 2 | 3 | 4;
   private readonly streaming: boolean | 'parallel';
   private readonly twoPhase: boolean;
@@ -45,6 +47,7 @@ export class PgOutputDecoder {
   private activeStreamXid: number | undefined;
 
   constructor(options: PgOutputDecoderOptions = {}) {
+    this.encoding = getPostgresTextCodec(options.encoding ?? 'UTF8');
     this.protocolVersion = options.protocolVersion ?? 1;
     this.streaming = options.streaming ?? false;
     this.twoPhase = options.twoPhase ?? false;
@@ -52,7 +55,7 @@ export class PgOutputDecoder {
   }
 
   decode(data: Uint8Array): PgOutputMessage {
-    const reader = new BufferReader(Buffer.isBuffer(data) ? data : Buffer.from(data));
+    const reader = new BufferReader(Buffer.isBuffer(data) ? data : Buffer.from(data), this.encoding);
     const message = this.readMessage(reader);
     reader.assertDone();
     this.commitMessage(message);
@@ -60,7 +63,7 @@ export class PgOutputDecoder {
   }
 
   decodeAll(data: Uint8Array): readonly PgOutputMessage[] {
-    const reader = new BufferReader(Buffer.isBuffer(data) ? data : Buffer.from(data));
+    const reader = new BufferReader(Buffer.isBuffer(data) ? data : Buffer.from(data), this.encoding);
     const messages: PgOutputMessage[] = [];
     const relationsBefore = new Map<number, PgOutputRelation | undefined>();
     const typesBefore = new Map<number, PgOutputType | undefined>();
@@ -261,10 +264,7 @@ export class PgOutputDecoder {
     if (![0x64, 0x6e, 0x66, 0x69].includes(replicaIdentityCode)) {
       throw protocolError('Invalid replica identity setting in Relation message');
     }
-    const count = reader.readInt16();
-    if (count < 0) {
-      throw protocolError('Invalid column count in Relation message');
-    }
+    const count = reader.readUInt16();
     const columns: PgOutputColumn[] = [];
     for (let index = 0; index < count; index += 1) {
       const flags = readByte(reader, 'column flags');
@@ -403,11 +403,8 @@ export class PgOutputDecoder {
     if (this.activeStreamXid === undefined) {
       return undefined;
     }
-    const xid = reader.readUInt32();
-    if (xid !== this.activeStreamXid) {
-      throw protocolError('Streamed message XID does not match its Stream Start message');
-    }
-    return xid;
+    // Changes can carry a subtransaction XID within the current stream segment.
+    return reader.readUInt32();
   }
 
   private readReferencedRelation(reader: BufferReader): PgOutputRelation {
@@ -442,8 +439,8 @@ export class PgOutputDecoder {
 }
 
 function readTuple(reader: BufferReader, relation: PgOutputRelation, allowPartial: boolean): readonly PgOutputTupleValue[] {
-  const count = reader.readInt16();
-  if (count < 0 || count > relation.columns.length || (!allowPartial && count !== relation.columns.length)) {
+  const count = reader.readUInt16();
+  if (count > relation.columns.length || (!allowPartial && count !== relation.columns.length)) {
     throw protocolError('Tuple column count does not match Relation metadata');
   }
   const values: PgOutputTupleValue[] = [];

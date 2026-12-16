@@ -1,6 +1,7 @@
 import { PostgresProtocolError } from '../errors.js';
 import { decodeErrorResponse } from '../protocol/messages.js';
 import { BufferReader, BufferWriter } from '../protocol/codec.js';
+import type { PostgresTextCodec } from '../text-encoding.js';
 import type { HotStandbyFeedback, PostgresLsn, ReplicationMessage, StandbyStatusUpdate } from '../types.js';
 import { formatPostgresLsn, parsePostgresLsn } from './lsn.js';
 
@@ -9,6 +10,7 @@ export { formatPostgresLsn, parsePostgresLsn } from './lsn.js';
 interface BackendMessage {
   readonly type: string;
   readonly body: Buffer;
+  readonly encoding?: PostgresTextCodec;
 }
 
 export interface ReplicationTransport {
@@ -64,7 +66,7 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
             await this.finishCopyBoth(true);
             return { done: true, value: undefined };
           case 'E':
-            throw decodeErrorResponse(message.body);
+            throw decodeErrorResponse(message.body, message.encoding);
           default:
             if (!this.handleCommonMessage(message)) {
               throw new PostgresProtocolError('Unexpected server message during replication: ' + message.type);
@@ -176,10 +178,13 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
       const message = await this.transport.readMessage();
       switch (message.type) {
         case 'd':
-          if (serverCopyDoneReceived) {
+          // PostgreSQL can send a final keepalive after its CopyDone.
+          if (serverCopyDoneReceived && decodeReplicationCopyData(message.body).kind !== 'keepalive') {
             throw new PostgresProtocolError('Received CopyData after replication CopyDone');
           }
-          decodeReplicationCopyData(message.body);
+          if (!serverCopyDoneReceived) {
+            decodeReplicationCopyData(message.body);
+          }
           break;
         case 'c':
           assertEmpty(message.body, 'CopyDone');
@@ -213,7 +218,7 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
           this.finished = true;
           return;
         case 'E':
-          throw decodeErrorResponse(message.body);
+          throw decodeErrorResponse(message.body, message.encoding);
         default:
           if (!this.handleCommonMessage(message)) {
             throw new PostgresProtocolError('Unexpected server message after replication CopyDone: ' + message.type);
@@ -250,10 +255,7 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
 
 function readRowDescriptionColumnCount(body: Buffer): number {
   const reader = new BufferReader(body);
-  const count = reader.readInt16();
-  if (count < 0) {
-    throw new PostgresProtocolError('Invalid RowDescription column count while ending replication');
-  }
+  const count = reader.readUInt16();
   for (let index = 0; index < count; index += 1) {
     reader.readCString();
     reader.readUInt32();
@@ -272,7 +274,7 @@ function readRowDescriptionColumnCount(body: Buffer): number {
 
 function validateDataRow(body: Buffer, columnCount: number): void {
   const reader = new BufferReader(body);
-  const count = reader.readInt16();
+  const count = reader.readUInt16();
   if (count !== columnCount) {
     throw new PostgresProtocolError('DataRow column count does not match RowDescription while ending replication');
   }
