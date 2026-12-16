@@ -1,6 +1,6 @@
 {
   "name": "postgres-protocol",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "PostgreSQL wire protocol clients, servers, connection pools, COPY, and replication for Node.js.",
   "repository": {
     "type": "git",
