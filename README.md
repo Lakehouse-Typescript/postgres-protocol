@@ -104,6 +104,7 @@ positions, and acknowledgements.
 - [Server: authentication, SQL callbacks, and TLS](docs/server.md)
 - [Replication: physical WAL and decoded pgoutput](docs/replication.md)
 - [Development and integration checks](docs/development.md)
+- [Changelog](CHANGELOG.md)
 
 ## Import paths
 

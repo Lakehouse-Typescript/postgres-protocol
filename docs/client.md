@@ -34,16 +34,73 @@ The **ssl** option accepts:
 - Node.js TLS options such as **ca**, **cert**, and **key** to configure TLS.
 - **false** to use a plain connection.
 
-The client supports SCRAM-SHA-256 and MD5 password authentication. It also
+For PostgreSQL 17 or later, set **sslNegotiation** to **direct** with
+**ssl: true** or TLS options to start the TLS handshake immediately. The
+default **postgres** mode uses PostgreSQL's SSL request.
+
+The client supports SCRAM-SHA-256, SCRAM-SHA-256-PLUS, and MD5 password authentication. It also
 supports PostgreSQL clear-text password authentication over TLS. Set
 **allowCleartextPassword** to **true** to permit that authentication method
 without TLS. For connections across a network, configure TLS on both sides.
+
+The **channelBinding** option defaults to **prefer** and uses TLS certificate
+binding when the server offers it. Set it to **require** to require channel-bound
+SCRAM authentication, or **disable** to use unbound SCRAM.
 
 **connectionTimeoutMs** defaults to 10 seconds. Set it to 0 to wait without
 a connection timeout.
 
 Set **onNotice** to receive server notices as **PostgresError** objects,
 including the SQLSTATE code and any diagnostic fields supplied by PostgreSQL.
+
+## Client encodings
+
+**clientEncoding** selects a PostgreSQL encoding at startup and defaults to
+**UTF8**. For example, use **LATIN1**, **WIN1252**, or **SJIS** when connecting
+to a session that uses those encodings. The **clientEncoding** property tracks
+changes reported by the server, including changes made with
+`SET client_encoding`.
+
+Text queries, parameters, column names, results, and diagnostics use the
+current encoding. Binary values and COPY chunks remain bytes. Use
+**getPostgresTextCodec(name)** to encode or decode text in raw parameter buffers
+and COPY data. When the client uses **SQL_ASCII**, text uses the reported
+server encoding. If the server also uses **SQL_ASCII**, bytes map to U+0000–U+00FF.
+**MULE_INTERNAL** also exposes a byte-preserving U+0000–U+00FF representation
+for connections to databases using that encoding.
+
+## OAuth and GSS authentication
+
+Provide **oauth.getToken** to use OAUTHBEARER over TLS. The callback receives
+the user name and, during discovery, the server's HTTPS discovery URL and scope.
+Return **null** to request discovery. The client reconnects once with the token
+returned for that discovery request. Validate the discovery URL against your
+configured identity provider before requesting a token.
+
+~~~ts
+const client = await PostgresProtocolClient.connect({
+  host: 'db.example.com',
+  user: 'app',
+  ssl: true,
+  oauth: {
+    getToken: async ({ discoveryUrl, scope }) => {
+      if (discoveryUrl === undefined) return null;
+      return obtainTokenFromConfiguredIssuer(discoveryUrl, scope);
+    },
+  },
+});
+~~~
+
+For GSSAPI or SSPI, provide **gss.createContext** using your platform's
+security library. Its **step** method returns the next token and whether
+mutual authentication is complete. The client disposes the context after
+authentication. Set **gssEncryption** with a provider implementing **wrap**
+and **unwrap** to request GSS-encrypted transport. Its context must negotiate
+mutual authentication, replay and sequence protection, integrity, and
+confidentiality. **maxPlaintextBytes** must respect the provider's wrap-size
+limit for a 16,380-byte token. Set **mode** to **require** or **prefer**.
+GSS encryption takes precedence over TLS when configured.
+When GSS encryption is declined, TLS uses the PostgreSQL SSL request.
 
 ## Run queries
 
@@ -83,6 +140,18 @@ value.writeInt32BE(42);
 await client.query('SELECT $1::int4', [
   { value, format: 1, typeOid: 23 },
 ]);
+~~~
+
+## Call a PostgreSQL function
+
+**callFunction()** sends a function-call message using the function OID.
+Supply each argument as a buffer or null with format **0** for text or **1**
+for binary. The result format defaults to binary.
+
+~~~ts
+const value = Buffer.alloc(4);
+value.writeInt32BE(42);
+const result = await client.callFunction(functionOid, [{ value, format: 1 }]);
 ~~~
 
 ## Reuse a prepared statement
@@ -157,6 +226,7 @@ console.log(Buffer.concat(chunks).toString('utf8'));
 
 The client awaits each **copyTo()** callback before reading the next chunk.
 If a callback throws, the client closes the connection.
+During **copyFrom()**, a server error stops consumption of the input iterable.
 
 ## Close a connection
 
@@ -215,5 +285,10 @@ Use **pool.connect()** when you need to manage the lease yourself. Call
   See the [replication guide](replication.md).
 - **protocolVersion** accepts **3.0** or **3.2**. The client requests 3.0 by
   default; it accepts a server's 3.0 fallback when it requests 3.2.
+- Read **client.protocolVersion** for the negotiated version and
+  **client.unsupportedProtocolOptions** for requested protocol extensions
+  the server did not recognize.
+- Extended queries support up to 65,535 parameters, subject to PostgreSQL's
+  statement and message size limits.
 - **maxMessageBytes** and **maxBufferedBytes** limit message and buffered
   data sizes. The default message limit is 64 MiB.

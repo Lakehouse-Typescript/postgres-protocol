@@ -52,6 +52,44 @@ PGPASSWORD="$PG_PASSWORD" psql \
 Call **await server.close()** during shutdown to stop accepting connections,
 close active sessions, and wait for their **onClose** callbacks to finish.
 
+## OAuth and GSS authentication
+
+Set **authentication.mode** to **oauth** with an HTTPS **discoveryUrl**,
+**scope**, and **validateToken** callback. The callback receives the token and
+startup request and returns whether the user may connect. OAuth requires TLS.
+
+For GSSAPI or SSPI, set **authentication.mode** to **gss** or **sspi**.
+Provide **createContext** to exchange tokens with a platform security library
+and **authorize** to map the established identity to the requested user.
+The context is disposed after authentication.
+
+Set **gssEncryption.createContext** to accept GSS-encrypted connections.
+The provider supplies **step**, **wrap**, **unwrap**, and **maxPlaintextBytes**.
+The transport requires confidential messages and enforces PostgreSQL's packet
+size limit. GSS authentication can reuse the established encryption context.
+**requireTls** selects TLS specifically.
+
+## Password authentication
+
+For clear-text password authentication over an encrypted connection, set
+**authentication.mode** to **password** and provide **verifyPassword**.
+The callback receives the password and startup request and returns whether
+the connection is authorized. **allowUnencrypted** explicitly enables this
+mode on an unencrypted connection.
+
+For PostgreSQL MD5 authentication, set **authentication.mode** to **md5**
+and provide **getVerifier**. Use **createMd5Verifier(password, user)** to
+create a PostgreSQL-compatible verifier. SCRAM-SHA-256 is also available
+through **scram-sha-256**.
+
+## Client encodings
+
+The session's **clientEncoding** identifies the encoding used for text on the
+wire. Call **await context.setClientEncoding(name)** to change it and notify
+the client. Query text, result fields, metadata, notices, and notifications use
+the selected encoding. Bound parameters and COPY chunks remain bytes.
+Use **getPostgresTextCodec(context.clientEncoding)** to read text parameters.
+
 ## Handle queries
 
 The **execute** callback receives:
@@ -103,6 +141,63 @@ cached result when the client executes the portal. The **execute** callback may
 run even if the client later skips Execute. Provide **describe** to return row
 metadata while leaving execution until Execute.
 
+## Handle function calls
+
+Provide **executeFunction** to handle PostgreSQL function-call messages.
+The callback receives the function OID, arguments, requested result format,
+session context, and cancellation signal. Return a buffer in the requested
+format or null.
+
+## Stream COPY data
+
+Return a COPY result from **execute** to handle `COPY FROM STDIN` or
+`COPY TO STDOUT`. For input, each **write** call receives a chunk of bytes.
+Chunks can cross row boundaries. **finish** returns the PostgreSQL command tag,
+such as `COPY 42`. **abort** can release resources after a failure.
+
+~~~ts
+return {
+  copy: 'in',
+  write: async (chunk, signal) => importStream.writeChunk(chunk, signal),
+  finish: async (signal) => `COPY ${await importStream.finish(signal)}`,
+  abort: async (error) => importStream.abort(error),
+};
+~~~
+
+For output, return an iterable of byte chunks and the command tag:
+
+~~~ts
+return {
+  copy: 'out',
+  source: exportStream,
+  commandTag: 'COPY 42',
+};
+~~~
+
+Set **overallFormat** and **columnFormats** for binary COPY. Text format is
+the default. For extended queries, describe COPY as having no result columns.
+The application supplies the import and export streams and the final row count.
+
+For replication and other bidirectional streams, return **copy: 'both'** with
+a **run** callback. Each **write** sends one CopyData message. **read** receives
+one message and returns null when the client ends its input. Return a command
+tag from **run** to finish the stream.
+
+~~~ts
+return {
+  copy: 'both',
+  run: async (channel, signal) => {
+    await channel.write(firstMessage);
+    while (!signal.aborted) {
+      const message = await channel.read();
+      if (message === null) break;
+      await handleFeedback(message);
+    }
+    return 'START_REPLICATION';
+  },
+};
+~~~
+
 ## Authentication and TLS
 
 The server supports two authentication modes:
@@ -113,8 +208,12 @@ The server supports two authentication modes:
 - **trust**: accept the connection without a PostgreSQL password challenge.
   The host application supplies the access-control checks for this mode.
 
+With TLS configured, SCRAM authentication also offers
+**SCRAM-SHA-256-PLUS** using the server certificate for channel binding.
+
 Set **tls** to Node.js TLS key and certificate options to support PostgreSQL
-SSL requests. Set **requireTls: true** to require TLS before authentication.
+SSL requests and direct TLS connections using PostgreSQL ALPN. Set
+**requireTls: true** to require TLS before authentication.
 The client can require TLS with **ssl: true**.
 
 For network-facing services, bind to the intended interface, configure TLS,
@@ -137,6 +236,16 @@ server uses PostgreSQL's standard socket filename for the selected port.
 
 ## Session lifecycle
 
+Use **sendNotification()** and **sendNotice()** on a session context to deliver
+asynchronous messages to that connection. The application selects the
+recipients for notifications. Messages sent during **onConnect** are delivered
+after startup completes.
+
+~~~ts
+await context.sendNotification('events', 'ready');
+await context.sendNotice('Import complete', { detail: '42 rows received' });
+~~~
+
 **onConnect** runs after authentication. **onClose** runs when that session
 ends. **onError** receives server errors, with session context when
 available. Update **context.transactionStatus** when the host engine changes
@@ -145,3 +254,7 @@ the transaction state.
 The server supports protocol versions **3.0** and **3.2**. By default, it
 can negotiate 3.2 when the client supports it. Set **protocolVersion** to
 **3.0** to cap the server at that version.
+
+Closing a prepared statement also closes its portals. Closing an unknown
+statement or portal succeeds. A simple query releases the unnamed statement
+and portal, and an empty extended query returns an empty query response.

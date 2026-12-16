@@ -74,6 +74,10 @@ can refer to the same metadata. **mapPgOutputTuple()** maps a full row or a
 replica-identity key tuple to column names. Tuple values keep their format:
 text, binary, null, or unchanged TOAST.
 
+For streamed transactions, a change's **xid** can identify a subtransaction.
+Use the enclosing **streamStart** event to associate it with the top level
+transaction, and handle **streamAbort** for rolled back subtransactions.
+
 ## Read raw WAL messages
 
 Use **startLogicalReplication()** when your application needs the raw
