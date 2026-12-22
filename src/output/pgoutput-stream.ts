@@ -4,7 +4,8 @@ import { PostgresReplicationStream } from '../replication/stream.js';
 
 export class PgOutputReplicationStream implements AsyncIterableIterator<PgOutputReplicationEvent> {
   private readonly decoder: PgOutputDecoder;
-  private readonly pending: PgOutputReplicationEvent[] = [];
+  private readonly pending: (PgOutputReplicationEvent | undefined)[] = [];
+  private pendingHead = 0;
   private reading = false;
 
   constructor(
@@ -39,7 +40,7 @@ export class PgOutputReplicationStream implements AsyncIterableIterator<PgOutput
     }
     this.reading = true;
     try {
-      const pending = this.pending.shift();
+      const pending = this.takePending();
       if (pending !== undefined) {
         return { done: false, value: pending };
       }
@@ -63,7 +64,7 @@ export class PgOutputReplicationStream implements AsyncIterableIterator<PgOutput
               message: decoded,
             });
           }
-          const next = this.pending.shift();
+          const next = this.takePending();
           if (next !== undefined) {
             return { done: false, value: next };
           }
@@ -75,6 +76,20 @@ export class PgOutputReplicationStream implements AsyncIterableIterator<PgOutput
     } finally {
       this.reading = false;
     }
+  }
+
+  private takePending(): PgOutputReplicationEvent | undefined {
+    const value = this.pending[this.pendingHead];
+    if (value === undefined) return undefined;
+    this.pending[this.pendingHead++] = undefined;
+    if (this.pendingHead === this.pending.length) {
+      this.pending.length = 0;
+      this.pendingHead = 0;
+    } else if (this.pendingHead >= 1024 && this.pendingHead * 2 >= this.pending.length) {
+      this.pending.splice(0, this.pendingHead);
+      this.pendingHead = 0;
+    }
+    return value;
   }
 
   async sendStandbyStatusUpdate(update: StandbyStatusUpdate): Promise<void> {
@@ -95,11 +110,13 @@ export class PgOutputReplicationStream implements AsyncIterableIterator<PgOutput
 
   async end(): Promise<void> {
     this.pending.length = 0;
+    this.pendingHead = 0;
     await this.replication.end();
   }
 
   async close(): Promise<void> {
     this.pending.length = 0;
+    this.pendingHead = 0;
     await this.replication.close();
   }
 

@@ -7,7 +7,8 @@ interface PendingRead {
 }
 
 export class SocketReader {
-  private readonly chunks: Buffer[] = [];
+  private readonly chunks: (Buffer | undefined)[] = [];
+  private chunkHead = 0;
   private bufferedBytes = 0;
   private pending: PendingRead | undefined;
   private closedError: Error | undefined;
@@ -100,13 +101,13 @@ export class SocketReader {
   }
 
   private take(length: number): Buffer {
-    const first = this.chunks[0];
+    const first = this.chunks[this.chunkHead];
     if (first !== undefined && first.length >= length) {
       const value = first.subarray(0, length);
       if (first.length === length) {
-        this.chunks.shift();
+        this.consumeChunk();
       } else {
-        this.chunks[0] = releaseLargeBuffer(first.subarray(length));
+        this.chunks[this.chunkHead] = releaseLargeBuffer(first.subarray(length));
       }
       this.bufferedBytes -= length;
       return releaseLargeBuffer(value);
@@ -114,7 +115,7 @@ export class SocketReader {
     const output = Buffer.allocUnsafe(length);
     let written = 0;
     while (written < length) {
-      const chunk = this.chunks[0];
+      const chunk = this.chunks[this.chunkHead];
       if (chunk === undefined) {
         throw new Error('SocketReader buffer accounting error');
       }
@@ -123,12 +124,23 @@ export class SocketReader {
       written += count;
       this.bufferedBytes -= count;
       if (count === chunk.length) {
-        this.chunks.shift();
+        this.consumeChunk();
       } else {
-        this.chunks[0] = releaseLargeBuffer(chunk.subarray(count));
+        this.chunks[this.chunkHead] = releaseLargeBuffer(chunk.subarray(count));
       }
     }
     return output;
+  }
+
+  private consumeChunk(): void {
+    this.chunks[this.chunkHead++] = undefined;
+    if (this.chunkHead === this.chunks.length) {
+      this.chunks.length = 0;
+      this.chunkHead = 0;
+    } else if (this.chunkHead >= 1024 && this.chunkHead * 2 >= this.chunks.length) {
+      this.chunks.splice(0, this.chunkHead);
+      this.chunkHead = 0;
+    }
   }
 
   private fail(error: Error): void {

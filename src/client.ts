@@ -95,13 +95,18 @@ interface BackendMessageWaiter {
 }
 
 class BackendMessageQueue {
-  private readonly messages: QueuedBackendMessage[] = [];
+  private readonly messages: (QueuedBackendMessage | undefined)[] = [];
+  private messageHead = 0;
   private readonly readers: BackendMessageWaiter[] = [];
   private readonly capacityWaiters: (() => void)[] = [];
   private bufferedBytes = 0;
   private failure: Error | undefined;
 
   constructor(private readonly maxBufferedBytes: number) {}
+
+  private get messageCount(): number {
+    return this.messages.length - this.messageHead;
+  }
 
   async push(message: BackendMessage): Promise<void> {
     const size = message.body.length + 5;
@@ -114,7 +119,7 @@ class BackendMessageQueue {
         reader.resolve(message);
         return;
       }
-      if (this.messages.length === 0 || this.bufferedBytes + size <= this.maxBufferedBytes) {
+      if (this.messageCount === 0 || this.bufferedBytes + size <= this.maxBufferedBytes) {
         this.messages.push({ message, size });
         this.bufferedBytes += size;
         return;
@@ -124,8 +129,16 @@ class BackendMessageQueue {
   }
 
   read(): Promise<BackendMessage> {
-    const queued = this.messages.shift();
+    const queued = this.messages[this.messageHead];
     if (queued !== undefined) {
+      this.messages[this.messageHead++] = undefined;
+      if (this.messageHead === this.messages.length) {
+        this.messages.length = 0;
+        this.messageHead = 0;
+      } else if (this.messageHead >= 1024 && this.messageHead * 2 >= this.messages.length) {
+        this.messages.splice(0, this.messageHead);
+        this.messageHead = 0;
+      }
       this.bufferedBytes -= queued.size;
       for (const wake of this.capacityWaiters.splice(0)) {
         wake();
@@ -142,9 +155,10 @@ class BackendMessageQueue {
     this.failure ??= error;
     if (discardQueued) {
       this.messages.length = 0;
+      this.messageHead = 0;
       this.bufferedBytes = 0;
     }
-    if (this.messages.length === 0) {
+    if (this.messageCount === 0) {
       for (const reader of this.readers.splice(0)) {
         reader.reject(this.failure);
       }
