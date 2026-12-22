@@ -2,6 +2,9 @@
 
 Build PostgreSQL protocol clients and servers in Node.js with TypeScript.
 
+[Quick start](#connect-to-postgresql) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
+
+
 Use the client to connect to PostgreSQL. Use the server to let tools such as
 psql and PostgreSQL drivers connect to your application. The library handles
 the PostgreSQL wire protocol; your application supplies SQL execution,
