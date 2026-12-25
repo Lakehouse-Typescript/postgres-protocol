@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createConnection, createServer } from 'node:net';
 import { test } from 'node:test';
-import { createPostgresProtocolServer, PostgresProtocolClient, PostgresProtocolPool, PostgresReplicationStream, prepareScramPassword } from '../dist/index.js';
+import { createPostgresProtocolServer, PostgresError, PostgresProtocolClient, PostgresProtocolPool, PostgresReplicationStream, prepareScramPassword } from '../dist/index.js';
 import { BufferReader, BufferWriter, encodeBackendMessage } from '../dist/protocol/codec.js';
 import { decodeErrorResponse, encodeDataRow } from '../dist/protocol/messages.js';
 
@@ -644,3 +644,39 @@ function withTimeout(promise, timeoutMs) {
     );
   });
 }
+
+test('pool disposal returns each lease once and permits reuse after a failed query', async () => {
+  for (const value of [-1, 0.5, NaN, Infinity, 2 ** 31]) {
+    assert.throws(() => new PostgresProtocolPool({ idleTimeoutMs: value }), RangeError);
+    assert.throws(() => new PostgresProtocolPool({ acquireTimeoutMs: value }), RangeError);
+  }
+  const server = createPostgresProtocolServer({
+    host: '127.0.0.1', port: 0, authentication: { mode: 'trust' },
+    execute: ({ input }) => {
+      if (input.query === 'fail') throw new PostgresError('test failure', { code: '22000' });
+      return { commandTag: 'SELECT 1', columns, rows: [['ok']] };
+    },
+  });
+  const { port } = await server.listen();
+  const pool = new PostgresProtocolPool({ host: '127.0.0.1', port, user: 'test', max: 1, acquireTimeoutMs: 2000 });
+  try {
+    const lease = await pool.connect();
+    try {
+      await assert.rejects(lease.query('fail'), /test failure/);
+    } finally {
+      await lease[Symbol.asyncDispose]();
+    }
+    const next = await pool.connect();
+    try {
+      assert.equal((await next.query('SELECT 1'))[0].rows[0][0], 'ok');
+    } finally {
+      next.release();
+      await next[Symbol.asyncDispose]();
+    }
+    assert.equal(pool.busyCount, 0);
+  } finally {
+    await pool[Symbol.asyncDispose]();
+    await pool.end();
+    await server.close();
+  }
+});

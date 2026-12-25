@@ -104,6 +104,11 @@ export class PostgresProtocolPoolConnection {
     this.releaseClient(error !== undefined || this.activeQueries !== 0);
   }
 
+  /** Return a borrowed connection once, including after an explicit release. */
+  async [Symbol.asyncDispose](): Promise<void> {
+    if (!this.released) this.release();
+  }
+
   private assertOpen(): void {
     if (this.released) {
       throw new PostgresError('Pooled PostgreSQL connection has been released', { code: '08003' });
@@ -249,6 +254,10 @@ export class PostgresProtocolPool {
         connection.release();
       }
     }
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.end();
   }
 
   end(): Promise<void> {
@@ -412,7 +421,7 @@ export class PostgresProtocolPool {
 }
 
 function validateTimeout(value: number, name: string): void {
-  if (!Number.isFinite(value) || value < 0 || value > 0x7fffffff) {
+  if (!Number.isSafeInteger(value) || value < 0 || value > 0x7fffffff) {
     throw new RangeError(name + ' must be between 0 and 2147483647 milliseconds');
   }
 }
