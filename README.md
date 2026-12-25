@@ -4,7 +4,7 @@ Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 
 Build PostgreSQL protocol clients and servers in Node.js with TypeScript.
 
-[Quick start](#connect-to-postgresql) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
+[Quick start](#connect-to-postgresql) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 
 
 Use the client to connect to PostgreSQL. Use the server to let tools such as
@@ -120,7 +120,6 @@ positions, and acknowledgements.
 - [Server: authentication, SQL callbacks, and TLS](docs/server.md)
 - [Replication: physical WAL and decoded pgoutput](docs/replication.md)
 - [Development and integration checks](docs/development.md)
-- [Changelog](CHANGELOG.md)
 
 ## Import paths
 
