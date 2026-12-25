@@ -28,6 +28,11 @@ test('SCRAM authenticates over TLS with required, preferred and disabled binding
   try {
     const address = await server.listen();
     const options = { host: '127.0.0.1', port: address.port, user: 'demo', password: 'test-password', ssl: { ca: cert } };
+    for (const ssl of [true, 'prefer']) {
+      await assert.rejects(PostgresProtocolClient.connect({ ...options, ssl }), {
+        code: 'DEPTH_ZERO_SELF_SIGNED_CERT',
+      });
+    }
     for (const channelBinding of ['require', 'prefer', 'disable']) {
       const client = await PostgresProtocolClient.connect({ ...options, channelBinding });
       try {

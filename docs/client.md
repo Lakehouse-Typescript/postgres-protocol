@@ -28,11 +28,21 @@ uses PostgreSQL's standard socket filename for the selected port.
 
 The **ssl** option accepts:
 
-- **true** to require TLS.
-- **prefer** to request TLS and continue without it only if the server
-  declines the SSL request.
+- **true** to require TLS and verify the server certificate.
+- **prefer** to verify the server certificate when TLS is available and
+  continue in plaintext only when the server declines the SSL request.
+  This client keeps Node.js certificate verification enabled in this mode.
 - Node.js TLS options such as **ca**, **cert**, and **key** to configure TLS.
 - **false** to use a plain connection.
+
+For a private certificate authority or a self-signed local server, use the
+hostname listed in the certificate and supply the trusted PEM file.
+
+~~~ts
+import { readFileSync } from 'node:fs';
+
+const ssl = { ca: readFileSync('ca.pem') };
+~~~
 
 For PostgreSQL 17 or later, set **sslNegotiation** to **direct** with
 **ssl: true** or TLS options to start the TLS handshake immediately. The

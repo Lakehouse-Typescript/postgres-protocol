@@ -519,10 +519,13 @@ export class PostgresConnection {
         cleanup();
         reject(error);
       };
+      const onClose = (): void => onError(new PostgresProtocolError('Connection closed during TLS negotiation'));
       const cleanup = (): void => {
+        tlsSocket.off('close', onClose);
         tlsSocket.off('secure', onSecure);
         tlsSocket.off('error', onError);
       };
+      tlsSocket.once('close', onClose);
       tlsSocket.once('secure', onSecure);
       tlsSocket.once('error', onError);
       tlsSocket.resume();

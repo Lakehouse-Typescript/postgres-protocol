@@ -32,7 +32,7 @@ const client = await PostgresProtocolClient.connect({
     ? {}
     : { password: process.env.PG_PASSWORD }),
   database: 'demo',
-  ssl: 'prefer',
+  ssl: true,
 });
 
 const [result] = await client.query('SELECT $1::int4 AS value', [42]);
