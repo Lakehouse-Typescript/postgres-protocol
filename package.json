@@ -1,12 +1,12 @@
 {
   "name": "postgres-protocol",
   "version": "0.3.0",
-  "description": "PostgreSQL wire protocol clients, servers, connection pools, COPY, and replication for Node.js.",
+  "description": "Build PostgreSQL wire protocol clients and servers in TypeScript with COPY and replication.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/postgres-protocol.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/postgres-protocol#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/postgres-protocol",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/postgres-protocol/issues"
   },
@@ -34,6 +34,7 @@
   },
   "files": [
     "dist/",
+    "!dist/**/*.map",
     "docs/",
     "CHANGELOG.md",
     "README.md",
@@ -88,7 +89,7 @@
   "scripts": {
     "lint": "npm run lint:errors",
     "lint:errors": "node scripts/check-error-contracts.mjs",
-    "prepack": "npm run build",
+    "prepack": "npm run build -- --sourceMap false --inlineSources false",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test"

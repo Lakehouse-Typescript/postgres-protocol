@@ -1,5 +1,7 @@
 # postgres-protocol
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 Build PostgreSQL protocol clients and servers in Node.js with TypeScript.
 
 [Quick start](#connect-to-postgresql) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
@@ -19,7 +21,15 @@ declarations.
 npm install postgres-protocol
 ~~~
 
+For a self-contained example, [start a local server and query it](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/postgres-local.md)
+with `postgres-database` and this client. The server chooses a free port and
+stops after the query.
+
 ## Connect to PostgreSQL
+
+Use a TLS-enabled server on `127.0.0.1:5432` with a trusted certificate,
+a `demo` database, and a `demo` user. Set `PG_PASSWORD` in your shell if
+the server uses password authentication. The query returns the text `42`.
 
 ~~~ts
 import { PostgresProtocolClient } from 'postgres-protocol';
@@ -35,10 +45,12 @@ const client = await PostgresProtocolClient.connect({
   ssl: true,
 });
 
-const [result] = await client.query('SELECT $1::int4 AS value', [42]);
-console.log(result?.rows[0]?.[0]); // "42"
-
-await client.close();
+try {
+  const [result] = await client.query('SELECT $1::int4 AS value', [42]);
+  console.log(result?.rows[0]?.[0]); // "42"
+} finally {
+  await client.close();
+}
 ~~~
 
 Query results use PostgreSQL's text format by default. Values arrive as
@@ -147,3 +159,6 @@ npm test
 
 The optional PostgreSQL and psql checks are described in the
 [development guide](docs/development.md).
+
+[lh-pkg]: https://www.npmjs.com/package/postgres-protocol
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
