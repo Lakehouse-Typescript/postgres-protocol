@@ -680,3 +680,35 @@ test('pool disposal returns each lease once and permits reuse after a failed que
     await server.close();
   }
 });
+
+test('concurrent shutdown drains a failing query and rejects waiting leases', { timeout: 5000 }, async () => {
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const server = createPostgresProtocolServer({
+    host: '127.0.0.1', port: 0, authentication: { mode: 'trust' },
+    execute: async () => {
+      started.resolve();
+      await finish.promise;
+      throw new PostgresError('statement failed', { code: '22000' });
+    },
+  });
+  const { port } = await server.listen();
+  const pool = new PostgresProtocolPool({ host: '127.0.0.1', port, user: 'test', max: 1 });
+  try {
+    const query = assert.rejects(pool.query('fail'), { code: '22000' });
+    await started.promise;
+    const waiting = assert.rejects(pool.connect(), { code: '08003' });
+    const closing = pool.end();
+    assert.equal(pool[Symbol.asyncDispose](), closing);
+    await waiting;
+    assert.equal(pool.busyCount, 1);
+    finish.resolve();
+    await Promise.all([query, closing]);
+    assert.equal(pool.busyCount, 0);
+    await assert.rejects(pool.connect(), { code: '08003' });
+  } finally {
+    finish.resolve();
+    await pool.end();
+    await server.close();
+  }
+});
