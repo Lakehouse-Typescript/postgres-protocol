@@ -1,4 +1,6 @@
-# PostgreSQL protocol features
+# Postgres Protocol features
+
+[Quick start](README.md#connect-to-postgresql) · [postgres-protocol](README.md)
 
 ## Build a client
 

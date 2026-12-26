@@ -1,11 +1,10 @@
-# postgres-protocol
+# Postgres Protocol — PostgreSQL clients and servers
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Build PostgreSQL wire protocol clients and servers in TypeScript for Node.js, with `COPY` and replication support.
 
-Build PostgreSQL protocol clients and servers in Node.js with TypeScript.
+Node.js 22.15.0+ · [`postgres-protocol` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#connect-to-postgresql) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
-
 
 Use the client to connect to PostgreSQL. Use the server to let tools such as
 psql and PostgreSQL drivers connect to your application. The library handles

@@ -108,8 +108,8 @@ query returns one result set.
 
 Throw **PostgresError** when a query fails. Set its SQLSTATE **code** and
 client-safe message. Optional **detail** and **hint** fields are sent to the
-client too. For example, **0A000** means the server does not support the
-requested feature:
+client too. Use **0A000** to identify requests for a feature outside the server’s
+supported set.
 
 ~~~ts
 throw new PostgresError('This query is not supported', { code: '0A000' });
