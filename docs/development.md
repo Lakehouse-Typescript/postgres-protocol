@@ -57,8 +57,7 @@ POSTGRES_REPLICATION_TEST_URL="postgresql://replicator@127.0.0.1:5432/postgres" 
 npm test
 ~~~
 
-The test runner skips each integration check when its environment variable
-is not set.
+Set the corresponding environment variable to enable each integration check.
 
 ## Encoding tables
 

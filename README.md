@@ -4,15 +4,12 @@ Build PostgreSQL wire protocol clients and servers in TypeScript for Node.js, wi
 
 Node.js 22.15.0+ · [`postgres-protocol` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#connect-to-postgresql) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
+[Quick start](#connect-to-postgresql) · [Server](#build-a-postgresql-server) · [Replication](#replicate-postgresql-changes) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Guides](#guides) · [Development](#development) · [License](LICENSE)
 
-Use the client to connect to PostgreSQL. Use the server to let tools such as
-psql and PostgreSQL drivers connect to your application. The library handles
-the PostgreSQL wire protocol; your application supplies SQL execution,
-storage, transaction rules, and access control.
-
-Requires Node.js 22.15 or later. The package is ESM and includes TypeScript
-declarations.
+Use the client for queries, row streams and replication. Use the server to
+connect psql and PostgreSQL drivers to your own engine. Your application
+supplies SQL execution, storage, transaction rules and access control.
+The package ships ES modules and TypeScript declarations.
 
 ## Install
 

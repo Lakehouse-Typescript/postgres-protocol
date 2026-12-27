@@ -106,13 +106,12 @@ Return one **QueryResult** or an array of results. A simple query can contain
 several commands, so the callback can return several results. An extended
 query returns one result set.
 
-Throw **PostgresError** when a query fails. Set its SQLSTATE **code** and
-client-safe message. Optional **detail** and **hint** fields are sent to the
-client too. Use **0A000** to identify requests for a feature outside the server’s
-supported set.
+Use **PostgresError** to send the client a SQLSTATE **code**, a message, and
+optional **detail** and **hint** fields. For example, **0A000** identifies a
+query outside the example server’s supported set.
 
 ~~~ts
-throw new PostgresError('This query is not supported', { code: '0A000' });
+throw new PostgresError('This example supports only SELECT 1', { code: '0A000' });
 ~~~
 
 The server sends these errors to the client and calls **onError**. An ordinary
@@ -123,21 +122,24 @@ to send a specific message to the client.
 
 A result can include **columns**, **rows**, a **commandTag**, and
 **transactionStatus**. A row is an array of values. Rows may be an array or
-an **AsyncIterable**, so the server can send large results without building
-them all in memory.
+an **AsyncIterable**. With an **AsyncIterable**, the server streams each row
+as your application produces it.
 
 Text values can be strings. Use a **Buffer** for exact field bytes. Use
-**FieldValue** when you have separate text and binary representations:
+**FieldValue** to provide text and binary representations of the same value.
+For example, this field represents the PostgreSQL `int4` value 42.
 
 ~~~ts
-{
+import type { FieldValue } from 'postgres-protocol';
+
+const field: FieldValue = {
   text: '42',
   binary: Buffer.from([0, 0, 0, 42]),
-}
+};
 ~~~
 
-For a result with columns, include its **commandTag**. A result without
-columns can omit the tag; the server uses **OK**.
+For a result with columns, include its **commandTag**. For a result with
+zero columns, the tag defaults to **OK**.
 
 ## Describe extended queries
 
@@ -150,8 +152,8 @@ Return the result columns from **describe** so the client receives a
 **RowDescription** before the first row. Include a PostgreSQL type OID for
 each result column; for example, OID 25 is **text**.
 
-The **describe** callback is optional. Simple queries run as usual without it.
-For an extended query, the server runs the bound query when the client asks to
+The **describe** callback is optional and applies only to extended queries.
+When you omit it, the server runs the bound query when the client asks to
 describe its portal, derives the row metadata from that result, and reuses the
 cached result when the client executes the portal. The **execute** callback may
 run even if the client later skips Execute. Provide **describe** to return row
@@ -191,7 +193,7 @@ return {
 ~~~
 
 Set **overallFormat** and **columnFormats** for binary COPY. Text format is
-the default. For extended queries, describe COPY as having no result columns.
+the default. For extended queries, describe COPY with an empty list of result columns.
 The application supplies the import and export streams and the final row count.
 
 For replication and other bidirectional streams, return **copy: 'both'** with
@@ -222,8 +224,8 @@ a stored **ScramVerifier** from **getVerifier**. Use
 and uses 4096 iterations by default. With TLS, SCRAM also offers
 **SCRAM-SHA-256-PLUS** using the server certificate for channel binding.
 
-Set **authentication.mode** to **trust** to accept a connection without a
-password challenge. The host application supplies the access-control checks.
+Set **authentication.mode** to **trust** to skip the password challenge and
+delegate access-control checks to the host application.
 
 Set **tls** to Node.js TLS key and certificate options to support PostgreSQL
 SSL requests and direct TLS connections using PostgreSQL ALPN. Set
@@ -236,7 +238,7 @@ use SCRAM authentication, and enforce authorization in the host application.
 ## Connections and limits
 
 - **maxConnections** defaults to 100 accepted connections, including clients
-  that are still starting up. Set it to 0 for no connection-count limit.
+  that are still starting up. Set it to 0 for unlimited connections.
 - **authenticationTimeoutMs** defaults to 60 seconds and covers startup and
   authentication. Set it to 0 to disable this deadline.
 - Startup packets are limited to 10 KB. Authentication messages are limited

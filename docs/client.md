@@ -206,9 +206,8 @@ console.log(summaries.map(({ commandTag, rowCount }) => ({
 ~~~
 
 Each callback receives the result-set index, column metadata, and one row.
-If a callback throws, the client closes that connection so a later query
-cannot read an incomplete response. A pool removes that connection and opens
-another when needed.
+If a callback throws, the client closes that connection to isolate the partial
+response. The pool opens a fresh connection for the next query as needed.
 
 ## Copy data
 
@@ -297,7 +296,7 @@ Use **pool.connect()** when you need to manage the lease yourself. Call
   default; it accepts a server's 3.0 fallback when it requests 3.2.
 - Read **client.protocolVersion** for the negotiated version and
   **client.unsupportedProtocolOptions** for requested protocol extensions
-  the server did not recognize.
+  outside the server’s supported set.
 - Extended queries support up to 65,535 parameters, subject to PostgreSQL's
   statement and message size limits.
 - **maxMessageBytes** and **maxBufferedBytes** limit message and buffered

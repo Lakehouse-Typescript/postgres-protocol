@@ -134,7 +134,7 @@ you acknowledge their LSN.
 ## Acknowledge progress
 
 Call **sendStandbyStatusUpdate()** with write, flush, and apply LSNs. The
-values must not move backward and must satisfy **write >= flush >= apply**:
+values must stay level or increase and satisfy **write >= flush >= apply**.
 
 - **writeLsn**: WAL received by your consumer.
 - **flushLsn**: WAL safely stored.

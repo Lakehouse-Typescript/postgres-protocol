@@ -39,6 +39,8 @@
     "README.md",
     "LICENSE"
   ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
@@ -83,7 +85,8 @@
     "./auth": {
       "types": "./dist/auth.d.ts",
       "default": "./dist/auth.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "lint": "npm run lint:errors",
