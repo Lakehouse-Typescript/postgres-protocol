@@ -180,5 +180,16 @@ npm test
 The optional PostgreSQL and psql checks are described in the
 [development guide](docs/development.md).
 
+### Check replication order
+
+The queue tests feed the connection many small socket chunks and drain a
+large logical replication batch. They check the order of both byte delivery
+and replication messages.
+
+~~~sh
+npm run build
+node --test test/queue-regressions.test.js
+~~~
+
 [lh-pkg]: https://www.npmjs.com/package/postgres-protocol
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
