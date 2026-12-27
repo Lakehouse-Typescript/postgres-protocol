@@ -28,7 +28,9 @@ stops after the query.
 
 Use a TLS-enabled server on `127.0.0.1:5432` with a trusted certificate,
 a `demo` database, and a `demo` user. Set `PG_PASSWORD` in your shell if
-the server uses password authentication. The query returns the text `42`.
+the server uses password authentication. Save this as `query.mjs` and run
+`node query.mjs`. The query returns the text `42`. Change the value in
+`[42]` to try another integer with the same parameterized statement.
 
 ~~~ts
 import { PostgresProtocolClient } from 'postgres-protocol';
