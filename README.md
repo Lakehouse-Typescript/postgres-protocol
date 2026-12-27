@@ -59,6 +59,16 @@ strings, buffers, or null. The client also supports prepared statements,
 streaming queries, COPY, notifications, cancellation, and connection pools.
 See the [client guide](docs/client.md).
 
+For a large result, replace the query inside `try` with this loop.
+`queryStream` waits for each callback before delivering the next row.
+Await your destination write inside the callback to pace the reader.
+
+~~~js
+await client.queryStream('SELECT generate_series(1, 3)', async ({ row }) => {
+  console.log(row[0]);
+});
+~~~
+
 ## Build a PostgreSQL server
 
 The server connects PostgreSQL clients to your query handler. This small
