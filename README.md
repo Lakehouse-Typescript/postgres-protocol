@@ -159,6 +159,16 @@ and [pgoutput message formats](https://www.postgresql.org/docs/current/protocol-
 SCRAM password preparation follows
 [RFC 4013](https://www.rfc-editor.org/rfc/rfc4013.html).
 
+## Resource cleanup
+
+Use `await using` with `PostgresPreparedStatement`, `PostgresProtocolClient` and
+`PostgresProtocolServer` to call `close()` on scope exit. Use `await using` with
+`PgOutputReplicationStream` and `PostgresReplicationStream` to call `end()` on scope
+exit.
+
+Declare the connection before prepared statements and replication streams. Scope exit
+ends replication and closes statements before closing the connection.
+
 ## Development
 
 ~~~sh

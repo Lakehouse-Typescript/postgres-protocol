@@ -754,6 +754,11 @@ export class PostgresProtocolClient {
     }
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   async close(): Promise<void> {
     if (this.closePromise !== undefined) {
       await this.closePromise;
@@ -1673,6 +1678,11 @@ export class PostgresPreparedStatement {
       throw new PostgresError('Prepared statement has been closed', { code: '26000' });
     }
     return this.executeOperation(parameters);
+  }
+
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   close(): Promise<void> {

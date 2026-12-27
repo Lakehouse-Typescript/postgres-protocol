@@ -108,6 +108,11 @@ export class PgOutputReplicationStream implements AsyncIterableIterator<PgOutput
     await this.replication.cancel();
   }
 
+  /** Calls `end()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.end();
+  }
+
   async end(): Promise<void> {
     this.pending.length = 0;
     this.pendingHead = 0;

@@ -134,6 +134,11 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
     await this.transport.cancel();
   }
 
+  /** Calls `end()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.end();
+  }
+
   async end(): Promise<void> {
     if (this.finished) {
       return;
