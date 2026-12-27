@@ -169,6 +169,13 @@ exit.
 Declare the connection before prepared statements and replication streams. Scope exit
 ends replication and closes statements before closing the connection.
 
+## Narrow caught errors
+
+Import `isPostgresError` from `postgres-protocol` or
+`postgres-protocol/errors`. `isPostgresError(error, '23505')` narrows
+`error.code` to `'23505'`. Pass several values to match any of them, or just
+`error` to match the class.
+
 ## Development
 
 ~~~sh

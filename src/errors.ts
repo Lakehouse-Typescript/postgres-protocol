@@ -63,3 +63,19 @@ export class PostgresProtocolError extends PostgresError {
     this.name = 'PostgresProtocolError';
   }
 }
+
+/** Match PostgresError and optionally narrow its code. */
+export function isPostgresError<
+  Value extends PostgresError['code'],
+>(
+  error: unknown, code: Value, ...others: Value[]
+): error is PostgresError & { readonly code: Value };
+export function isPostgresError(
+  error: unknown, ...codes: PostgresError['code'][]
+): error is PostgresError;
+export function isPostgresError(
+  error: unknown, ...codes: PostgresError['code'][]
+): error is PostgresError {
+  return error instanceof PostgresError &&
+    (codes.length === 0 || codes.includes(error.code));
+}

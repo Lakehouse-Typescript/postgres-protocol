@@ -69,3 +69,4 @@ export type {
   WireFormat,
 } from './types.js';
 export * from './wire.js';
+export { isPostgresError } from './errors.js';
