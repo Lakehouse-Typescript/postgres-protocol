@@ -2,9 +2,11 @@
 
 Send parameterized queries, stream rows and replicate changes from PostgreSQL in Node.js. The server API also lets psql and PostgreSQL drivers connect to your own query engine.
 
-Node.js 22.15+ · [`postgres-protocol` on npm](https://www.npmjs.com/package/postgres-protocol) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`postgres-protocol` on npm](https://www.npmjs.com/package/postgres-protocol) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
-## Install
+<a id="install"></a>
+
+## Quick start
 
 ~~~sh
 npm install postgres-protocol
