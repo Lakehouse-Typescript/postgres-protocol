@@ -27,7 +27,9 @@ export interface ReplicationTransport {
 
 export class PostgresReplicationStream implements AsyncIterableIterator<ReplicationMessage> {
   private finished = false;
+  private ending = false;
   private reading = false;
+  private writes = Promise.resolve();
   private writeLsn = 0n;
   private flushLsn = 0n;
   private applyLsn = 0n;
@@ -53,11 +55,8 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
           case 'd': {
             const replicationMessage = decodeReplicationCopyData(message.body);
             if (replicationMessage.kind === 'keepalive' && replicationMessage.replyRequested) {
-              await this.sendStandbyStatusUpdate({
-                writeLsn: this.writeLsn,
-                flushLsn: this.flushLsn,
-                applyLsn: this.applyLsn,
-              });
+              // Read all three positions after earlier writes have completed.
+              await this.enqueueWrite(() => this.sendStatus(this.writeLsn, this.flushLsn, this.applyLsn));
             }
             return { done: false, value: replicationMessage };
           }
@@ -75,8 +74,7 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
         }
       }
     } catch (cause) {
-      this.finished = true;
-      this.transport.destroy();
+      this.destroy();
       throw cause;
     } finally {
       this.reading = false;
@@ -88,6 +86,13 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
     const writeLsn = parsePostgresLsn(update.writeLsn);
     const flushLsn = parsePostgresLsn(update.flushLsn);
     const applyLsn = parsePostgresLsn(update.applyLsn);
+    const { timestamp, replyRequested } = update;
+    await this.enqueueWrite(() => this.sendStatus(writeLsn, flushLsn, applyLsn, timestamp, replyRequested));
+  }
+
+  private async sendStatus(
+    writeLsn: bigint, flushLsn: bigint, applyLsn: bigint, timestamp = postgresTimestampNow(), replyRequested = false,
+  ): Promise<void> {
     if (writeLsn < this.writeLsn || flushLsn < this.flushLsn || applyLsn < this.applyLsn) {
       throw new RangeError('Replication acknowledgement LSNs must not move backwards');
     }
@@ -99,9 +104,9 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
       .writeBytes(uint64(writeLsn))
       .writeBytes(uint64(flushLsn))
       .writeBytes(uint64(applyLsn))
-      .writeBytes(int64(update.timestamp ?? postgresTimestampNow()))
-      .writeBytes(Buffer.from([update.replyRequested === true ? 1 : 0]));
-    await this.transport.sendCopyData(writer.toBuffer());
+      .writeBytes(int64(timestamp))
+      .writeBytes(Buffer.from([replyRequested === true ? 1 : 0]));
+    await this.sendCopyData(writer.toBuffer());
     this.writeLsn = writeLsn;
     this.flushLsn = flushLsn;
     this.applyLsn = applyLsn;
@@ -120,13 +125,35 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
       .writeInt32(feedback.globalXminEpoch)
       .writeUInt32(feedback.catalogXmin)
       .writeInt32(feedback.catalogXminEpoch);
-    await this.transport.sendCopyData(writer.toBuffer());
+    await this.enqueueWrite(() => this.sendCopyData(writer.toBuffer()));
   }
 
   async requestPrimaryStatusUpdate(timestamp = postgresTimestampNow()): Promise<void> {
     this.assertOpen();
     const payload = new BufferWriter().writeBytes(Buffer.from('p')).writeBytes(int64(timestamp)).toBuffer();
-    await this.transport.sendCopyData(payload);
+    await this.enqueueWrite(() => this.sendCopyData(payload));
+  }
+
+  private enqueueWrite(operation: () => Promise<void>): Promise<void> {
+    this.assertOpen();
+    const result = this.writes.then(() => {
+      this.assertConnected();
+      return operation();
+    });
+    // A rejected position belongs to its caller. Later valid updates can still run.
+    this.writes = result.catch(() => undefined);
+    return result;
+  }
+
+  private async sendCopyData(payload: Buffer): Promise<void> {
+    try {
+      await this.transport.sendCopyData(payload);
+    } catch (cause) {
+      // A failed transport leaves delivery uncertain. Stop the entire queue.
+      this.destroy();
+      throw cause;
+    }
+    this.assertConnected();
   }
 
   async cancel(): Promise<void> {
@@ -150,8 +177,7 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
     try {
       await this.finishCopyBoth(false);
     } catch (cause) {
-      this.finished = true;
-      this.transport.destroy();
+      this.destroy();
       throw cause;
     } finally {
       this.reading = false;
@@ -159,6 +185,10 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
   }
 
   async close(): Promise<void> {
+    this.destroy();
+  }
+
+  private destroy(): void {
     if (this.finished) {
       return;
     }
@@ -177,6 +207,9 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
   }
 
   private async finishCopyBoth(serverCopyDoneReceived: boolean): Promise<void> {
+    this.ending = true;
+    await this.writes;
+    this.assertConnected();
     await this.transport.sendCopyDone();
     let resultColumnCount: number | undefined;
     for (;;) {
@@ -252,6 +285,13 @@ export class PostgresReplicationStream implements AsyncIterableIterator<Replicat
   }
 
   private assertOpen(): void {
+    this.assertConnected();
+    if (this.ending) {
+      throw new Error('PostgresReplicationStream is ending');
+    }
+  }
+
+  private assertConnected(): void {
     if (this.finished) {
       throw new Error('PostgresReplicationStream is closed');
     }

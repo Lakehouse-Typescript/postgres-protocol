@@ -116,11 +116,12 @@ const stream = await client.startPhysicalReplication({
 
 for await (const message of stream) {
   if (message.kind === 'xlogData') {
-    await storeWalChunk(message.data);
+    await storeWalChunk(message.walStart, message.data);
+    const storedThrough = message.walStart + BigInt(message.data.length);
     await stream.sendStandbyStatusUpdate({
-      writeLsn: message.walEnd,
-      flushLsn: message.walEnd,
-      applyLsn: message.walEnd,
+      writeLsn: storedThrough,
+      flushLsn: storedThrough,
+      applyLsn: 0n,
     });
   }
 }
@@ -128,23 +129,28 @@ for await (const message of stream) {
 await client.close();
 ~~~
 
-Define **storeWalChunk()** in your application so it persists the bytes before
-you acknowledge their LSN.
+Define **storeWalChunk()** to persist each physical WAL chunk at its starting
+position and flush it to disk before returning. Acknowledge the position
+immediately after the stored bytes. **walEnd** reports the primary's current
+WAL end, which can be ahead of this chunk. This archive-only example leaves
+**applyLsn** at zero. A replaying standby can advance it as it applies WAL.
 
 ## Acknowledge progress
 
 Call **sendStandbyStatusUpdate()** with write, flush, and apply LSNs. The
 values must stay level or increase and satisfy **write >= flush >= apply**.
 
-- **writeLsn**: WAL received by your consumer.
+- **writeLsn**: WAL written by your consumer.
 - **flushLsn**: WAL safely stored.
 - **applyLsn**: changes applied to the destination.
 
 Advance each position only after the matching work is complete. PostgreSQL
 can resend recent changes after a server crash, so make destination writes
 idempotent or track LSNs to identify changes that were already applied.
-When the primary requests a keepalive reply, the stream automatically sends
-the last acknowledged positions.
+The stream sends updates in call order. Each update is checked against the
+last successful send. A keepalive reply waits for earlier updates and uses
+their latest acknowledged positions. After a transport failure, reconnect
+and resume from your durable checkpoint.
 
 Call **sendHotStandbyFeedback()** to send xmin feedback when your consumer
 needs it. Call **requestPrimaryStatusUpdate()** to ask the primary for a
@@ -152,10 +158,11 @@ status update.
 
 ## End a stream
 
-Call **await stream.end()** to finish the COPY BOTH exchange cleanly and
-return the connection to query mode. **await stream.close()** destroys the
-connection immediately. A **for await** loop also ends the stream cleanly
-when it exits early.
+Call **await stream.end()** to drain queued feedback, finish the COPY BOTH
+exchange cleanly and return the connection to query mode. Submit all
+feedback before calling **end()**. **await stream.close()** destroys the
+connection immediately and stops queued writes. A **for await** loop also
+ends the stream cleanly when it exits early.
 
 Replication acknowledgements are part of data safety. Persist or apply
 changes before advancing the matching LSN.
