@@ -395,6 +395,42 @@ test('interoperates with PostgreSQL extended queries and streaming', {
   }
 });
 
+test('PostgreSQL preserves queued binary values and resolves partially typed statements', {
+  skip: postgresUrl === undefined ? 'Set POSTGRES_TEST_URL to run PostgreSQL integration checks' : false,
+  timeout: 10000,
+}, async () => {
+  const client = await PostgresProtocolClient.connect(parsePostgresUrl(postgresUrl));
+  try {
+    const types = [23, 0];
+    const preparing = client.prepare(
+      'select $1::int4, (extract(epoch from $2::timestamptz) * 1000)::bigint, $3::text',
+      { parameterTypes: types },
+    );
+    types[0] = 25;
+    const statement = await preparing;
+    assert.deepEqual(statement.parameterTypes, [23, 1184, 25]);
+    const bytes = Buffer.alloc(4);
+    const row = [{ value: bytes, format: 1, typeOid: 23 }, new Date(0), ''];
+    const expected = [];
+    const pending = [];
+    for (const [i, time] of [
+      '0000-02-29T12:34:56.789Z', '-000001-11-30T00:00:00.123Z',
+      '2024-01-01T00:00:00.000Z', '+010000-01-01T00:00:00.000Z',
+    ].entries()) {
+      bytes.writeInt32BE(i);
+      row[1].setTime(Date.parse(time));
+      row[2] = 'row-' + i;
+      expected.push([String(i), String(row[1].getTime()), row[2]]);
+      pending.push(statement.execute(row));
+    }
+    const results = await Promise.all(pending);
+    assert.deepEqual(results.map(([result]) => result.rows[0]), expected);
+    await statement.close();
+  } finally {
+    await client.close();
+  }
+});
+
 test('physical replication end drains the PostgreSQL final handshake', {
   skip: replicationUrl === undefined ? 'Set POSTGRES_REPLICATION_TEST_URL to run replication integration checks' : false,
 }, async () => {
@@ -484,16 +520,20 @@ test('psql streams COPY through simple and extended queries', {
   skip: psqlSmokeEnabled ? false : 'Set POSTGRES_PROTOCOL_PSQL_TEST=1 to run the psql interoperability check',
   timeout: 10000,
 }, async () => {
-  const chunks = [];
+  const copies = [];
   const server = createPostgresProtocolServer({
     host: '127.0.0.1', port: 0, authentication: { mode: 'trust' },
     describe: () => ({ parameterTypes: [] }),
     execute: ({ input }) => {
       if (/copy .* from stdin/i.test(input.query)) {
+        const chunks = [];
         return {
           copy: 'in', columnFormats: [0],
           write: (chunk) => { chunks.push(Buffer.from(chunk)); },
-          finish: () => 'COPY 2',
+          finish: () => {
+            copies.push(Buffer.concat(chunks).toString());
+            return 'COPY 2';
+          },
         };
       }
       return { copy: 'out', columnFormats: [0], source: [Buffer.from('one\ntwo\n')], commandTag: 'COPY 2' };
@@ -505,8 +545,12 @@ test('psql streams COPY through simple and extended queries', {
       '-X', '-qAt', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1',
       '-p', String(address.port), '-U', 'demo', '-d', 'demo',
     ], 'copy items from stdin;\none\ntwo\n\\.\ncopy items from stdin \\bind \\g\nthree\nfour\n\\.\ncopy items to stdout;\n');
-    assert.equal(Buffer.concat(chunks).toString(), 'one\ntwo\nthree\nfour\n');
-    assert.equal(result.stdout.trim(), 'one\ntwo');
+    const version = spawnSync('psql', ['--version'], { encoding: 'utf8' }).stdout?.match(/PostgreSQL\) (\d+)/);
+    assert.ok(version, 'Expected psql to report its major version');
+    // psql 16 and 17 send the inline end marker in CopyData. psql 18 consumes it locally.
+    const marker = Number(version[1]) < 18 ? '\\.\n' : '';
+    assert.deepEqual(copies, ['one\ntwo\n' + marker, 'three\nfour\n' + marker]);
+    assert.equal(result.stdout, 'one\ntwo\n');
   } finally {
     await server.close();
   }
@@ -517,7 +561,7 @@ function parsePostgresUrl(value) {
   const user = decodeURIComponent(url.username || 'postgres');
   const database = decodeURIComponent(url.pathname.slice(1)) || user;
   return {
-    host: url.hostname,
+    host: decodeURIComponent(url.hostname),
     port: url.port === '' ? 5432 : Number(url.port),
     user,
     database,

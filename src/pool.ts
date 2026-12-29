@@ -1,14 +1,17 @@
 import { PostgresError } from './errors.js';
 import { PostgresProtocolClient } from './client.js';
+import { captureParameters } from './client-parameters.js';
 import type {
   ClientCopyResult,
   ClientParameter,
+  ClientCopySource,
   ClientQueryResult,
   ClientQueryStreamRow,
   ClientQuerySummary,
   PostgresProtocolClientOptions,
   PostgresProtocolPoolOptions,
 } from './types.js';
+import { captureCopySource } from './client-copy.js';
 
 interface PoolWaiter {
   active: boolean;
@@ -69,7 +72,7 @@ export class PostgresProtocolPoolConnection {
 
   async copyFrom(
     query: string,
-    source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+    source: ClientCopySource,
   ): Promise<ClientCopyResult> {
     this.assertOpen();
     this.activeQueries += 1;
@@ -187,9 +190,10 @@ export class PostgresProtocolPool {
   }
 
   async query(query: string, parameters?: readonly ClientParameter[]): Promise<readonly ClientQueryResult[]> {
+    const captured = parameters === undefined ? undefined : captureParameters(parameters);
     const connection = await this.connect();
     try {
-      return await connection.query(query, parameters);
+      return await connection.query(query, captured);
     } finally {
       connection.release();
     }
@@ -200,9 +204,10 @@ export class PostgresProtocolPool {
     onRow: (row: ClientQueryStreamRow) => void | Promise<void>,
     parameters?: readonly ClientParameter[],
   ): Promise<readonly ClientQuerySummary[]> {
+    const captured = parameters === undefined ? undefined : captureParameters(parameters);
     const connection = await this.connect();
     try {
-      return await connection.queryStream(query, onRow, parameters);
+      return await connection.queryStream(query, onRow, captured);
     } finally {
       if (!connection.isReleased) {
         connection.release();
@@ -212,11 +217,12 @@ export class PostgresProtocolPool {
 
   async copyFrom(
     query: string,
-    source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+    source: ClientCopySource,
   ): Promise<ClientCopyResult> {
+    const captured = captureCopySource(source);
     const connection = await this.connect();
     try {
-      return await connection.copyFrom(query, source);
+      return await connection.copyFrom(query, captured);
     } finally {
       if (!connection.isReleased) {
         connection.release();

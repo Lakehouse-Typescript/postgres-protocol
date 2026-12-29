@@ -1,6 +1,6 @@
-# Postgres Protocol — PostgreSQL wire clients and servers for TypeScript
+# Postgres Protocol
 
-Send parameterized queries, stream rows and replicate changes from PostgreSQL in Node.js. The server API also lets psql and PostgreSQL drivers connect to your own query engine.
+Run parameterized queries, stream rows and follow changes from PostgreSQL in Node.js. If you’re building a query engine, the server API lets `psql` and PostgreSQL drivers connect to it.
 
 Node.js 22.15+ · [`postgres-protocol` on npm](https://www.npmjs.com/package/postgres-protocol) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -12,17 +12,13 @@ Node.js 22.15+ · [`postgres-protocol` on npm](https://www.npmjs.com/package/pos
 npm install postgres-protocol
 ~~~
 
-For a self-contained example, [start a local server and query it](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/postgres-local.md)
-with `postgres-database` and this client. The server chooses a free port and
-stops after the query.
+To try both sides of the connection, [start a local server and query it](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/postgres-local.md) with `postgres-database` and this client. The server picks a free port and stops after the query.
 
 ## Connect to PostgreSQL
 
-Use a TLS-enabled server on `127.0.0.1:5432` with a trusted certificate,
-a `demo` database, and a `demo` user. Set `PG_PASSWORD` in your shell if
-the server uses password authentication. Save this as `query.mjs` and run
-`node query.mjs`. The query returns the text `42`. Change the value in
-`[42]` to try another integer with the same parameterized statement.
+For this example, you’ll need a PostgreSQL server at `127.0.0.1:5432` with TLS and a trusted certificate. Use a `demo` database and a `demo` user. If the server requires a password, set `PG_PASSWORD` in your shell.
+
+Save this as `query.mjs` and run `node query.mjs`. You’ll get `42` back as text. Try another integer by changing `[42]` and keeping the SQL as written.
 
 ~~~js
 import { PostgresProtocolClient } from 'postgres-protocol';
@@ -46,10 +42,7 @@ try {
 }
 ~~~
 
-Query results use PostgreSQL's text format by default. Values arrive as
-strings, buffers, or null. The client also supports prepared statements,
-streaming queries, COPY, notifications, cancellation, and connection pools.
-See the [client guide](docs/client.md).
+PostgreSQL uses text format by default here. Values arrive as strings, buffers or `null`. The [client guide](docs/client.md) covers prepared statements, streaming queries, COPY, notifications, cancellation and connection pools.
 
 ## Build a PostgreSQL server
 

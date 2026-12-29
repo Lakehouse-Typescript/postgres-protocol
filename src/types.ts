@@ -309,6 +309,9 @@ export interface ClientQueryStreamRow {
   readonly row: readonly ClientFieldValue[];
 }
 
+export type ClientCopyChunk = string | Uint8Array;
+export type ClientCopySource = ClientCopyChunk | Iterable<ClientCopyChunk> | AsyncIterable<ClientCopyChunk>;
+
 export interface ClientCopyResponse {
   readonly overallFormat: WireFormat;
   readonly columnFormats: readonly WireFormat[];

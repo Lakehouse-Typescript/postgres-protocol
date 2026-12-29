@@ -358,6 +358,56 @@ test('unrepresentable COPY failure messages still send CopyFail', { timeout: 500
   }
 });
 
+test('COPY IN preserves the source error and connection when the encoded reason exceeds the frame budget', { timeout: 5000 }, async () => {
+  const aborts = [];
+  const server = serverWith({ maxMessageBytes: 256, execute: ({ input }) => input.query === 'copy' ? {
+    copy: 'in', write: () => {}, finish: () => 'COPY 0', abort: (error) => aborts.push(error.message),
+  } : { commandTag: 'OK' } });
+  let client;
+  try {
+    client = await connect(await listen(server), { maxMessageBytes: 256 });
+    // The first reason fits in CopyFail, but its echo with diagnostic fields would exceed 256 bytes.
+    for (const cause of [new Error('🍊'.repeat(60)), new Error('a'.repeat(512)), new Error('short reason')]) {
+      async function* source() {
+        yield Buffer.from('partial\n');
+        throw cause;
+      }
+      await assert.rejects(client.copyFrom('copy', source()), (error) => error === cause);
+      assert.equal((await client.query('after failure'))[0].commandTag, 'OK');
+    }
+    assert.equal(aborts.length, 3);
+    assert.match(aborts[0], /COPY input failed/);
+    assert.match(aborts[1], /COPY input failed/);
+    assert.match(aborts[2], /short reason/);
+  } finally {
+    await client?.close();
+    await server.close();
+  }
+});
+
+test('COPY IN frames only the visible bytes of a reusable cursor buffer', { timeout: 5000 }, async () => {
+  const chunks = [];
+  const server = serverWith({ maxMessageBytes: 256, execute: () => ({
+    copy: 'in', write: (chunk) => { chunks.push(chunk); }, finish: () => 'COPY 2',
+  }) });
+  let client;
+  try {
+    client = await connect(await listen(server), { maxMessageBytes: 256 });
+    const bytes = new Uint8Array(512).fill(255).subarray(3, 509);
+    function* source() {
+      yield bytes.fill(1);
+      yield bytes.fill(2);
+      bytes.fill(3);
+    }
+    assert.equal((await client.copyFrom('copy', source())).rowCount, 2);
+    assert.deepEqual(chunks.map((chunk) => chunk.length), [252, 252, 2, 252, 252, 2]);
+    assert.deepEqual(Buffer.concat(chunks), Buffer.concat([Buffer.alloc(506, 1), Buffer.alloc(506, 2)]));
+  } finally {
+    await client?.close();
+    await server.close();
+  }
+});
+
 test('small socket reads release large backing buffers', { timeout: 5000 }, async () => {
   const stream = new PassThrough();
   const reader = new SocketReader(stream, 2 * 1024 * 1024);

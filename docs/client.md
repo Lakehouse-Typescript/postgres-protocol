@@ -124,9 +124,17 @@ Passing parameters uses PostgreSQL's extended-query protocol. PostgreSQL
 receives parameter values separately from the SQL text. Pass user-provided
 values as parameters so they stay separate from the SQL statement.
 
+The client and pool capture the parameter list, dates and bound buffers
+when you call **query()**, **queryStream()** or a prepared statement's
+**execute()**. You can reuse a row or refill its buffers immediately.
+Text uses the connection encoding in effect when each query runs.
+Pass **null** for SQL NULL and supply a value for every parameter.
+
 Primitive parameters such as strings, numbers, booleans, and bigints use text
-format. A JavaScript **Date** is sent as a UTC ISO 8601 timestamp, which
-represents an instant. Use it with **timestamptz**. Pass a wall-clock
+format. A JavaScript **Date** is sent as a UTC timestamp, which represents
+an instant. Years 1 through 9999 use ISO 8601. Other years use PostgreSQL's
+extended year or BC notation, with JavaScript year zero mapping to 1 BC.
+Use a **Date** with **timestamptz**. Pass a wall-clock
 **timestamp without time zone** as a string:
 
 ~~~ts
@@ -185,6 +193,12 @@ await statement.close();
 Prepared statements are scoped to their connection. Keep the connection open
 while you use the statement.
 
+You can specify the first few OIDs or use `0` for a type PostgreSQL should
+infer. The client requests the [statement description](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY)
+in the same round trip. For example, preparing `SELECT $1::int4, $2::text`
+with `parameterTypes: [23]` gives `statement.parameterTypes` of `[23, 25]`.
+Use those resolved OIDs when binding binary values.
+
 ## Stream query rows
 
 **query()** buffers all rows. Use **queryStream()** when you want to process
@@ -211,17 +225,24 @@ response. The pool opens a fresh connection for the next query as needed.
 
 ## Copy data
 
-**copyFrom()** sends chunks from an iterable or async iterable to
-**COPY ... FROM STDIN**. **copyTo()** passes each data chunk from
+**copyFrom()** accepts a string, a `Uint8Array` (including a Node.js `Buffer`),
+or a synchronous or asynchronous iterable mixing both. The client, pool,
+and leased connections accept the same `ClientCopySource` type.
+**copyTo()** passes each data chunk from
 **COPY ... TO STDOUT** to your callback. Both methods return the command tag,
 row count when PostgreSQL provides it, and COPY format details.
 
-~~~ts
-import { Readable } from 'node:stream';
+The client encodes strings with the session's `client_encoding` and sends
+byte chunks exactly as supplied. Include row separators in your input.
+Adjacent strings can split a Unicode character. Synchronous text rows
+travel in batches. Async producers send complete characters before the
+client requests another chunk. A single byte view is copied at call time,
+and iterable input is read once the server starts COPY.
 
+~~~ts
 const loaded = await client.copyFrom(
   'COPY events (id, payload) FROM STDIN WITH (FORMAT csv)',
-  Readable.from([Buffer.from('1,hello\\n')]),
+  ['1,hello\n', Buffer.from('2,world\n'), '3,München 🏔\n'],
 );
 console.log(loaded.commandTag, loaded.rowCount);
 
@@ -236,6 +257,11 @@ console.log(Buffer.concat(chunks).toString('utf8'));
 The client awaits each **copyTo()** callback before reading the next chunk.
 If a callback throws, the client closes the connection.
 During **copyFrom()**, a server error stops consumption of the input iterable.
+The client sends each visible byte range in frames up to `maxMessageBytes`,
+including the four-byte length field. A producer can reuse its buffer when
+the client requests the next chunk. If the producer throws, the client
+sends a short diagnostic when needed to fit the message budget and returns
+the original error to the caller once the server is ready.
 
 ## Close a connection
 

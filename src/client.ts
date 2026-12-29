@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { setImmediate } from 'node:timers/promises';
 import { once } from 'node:events';
 import { createConnection, isIP, type Socket } from 'node:net';
 import { connect as connectTls, TLSSocket } from 'node:tls';
 import type { Duplex } from 'node:stream';
 import { PostgresError, PostgresProtocolError } from './errors.js';
+import { captureParameters, type CapturedParameter } from './client-parameters.js';
 import { getPostgresTextCodec, type PostgresTextCodec } from './text-encoding.js';
 import { ScramClientExchange } from './scram.js';
 import { tlsServerEndPoint } from './tls-channel-binding.js';
@@ -16,6 +18,7 @@ import { decodeErrorResponse } from './protocol/messages.js';
 import { SocketReader } from './protocol/socket-reader.js';
 import { isSocketDirectory, postgresSocketPath } from './protocol/socket-path.js';
 import { writeStream } from './protocol/socket-writer.js';
+import { captureCopySource } from './client-copy.js';
 import { validateProtocolOptions } from './protocol/validation.js';
 import { PgOutputReplicationStream } from './output/pgoutput-stream.js';
 import { buildStartLogicalReplicationCommand, buildStartPhysicalReplicationCommand } from './replication/commands.js';
@@ -23,8 +26,10 @@ import { PostgresReplicationStream, type ReplicationTransport } from './replicat
 import type {
   BoundParameter,
   ClientFieldValue,
+  ClientCopyChunk,
   ClientCopyResponse,
   ClientCopyResult,
+  ClientCopySource,
   ClientParameter,
   ClientQueryResult,
   ClientQueryStreamRow,
@@ -324,6 +329,7 @@ export class PostgresProtocolClient {
     if (!this.isConnected) {
       throw new PostgresError('PostgreSQL client is not connected', { code: '08003' });
     }
+    const captured = parameters === undefined ? undefined : captureParameters(parameters);
     return this.enqueue(async () => {
       if (!this.isConnected) {
         throw new PostgresError('PostgreSQL client is not connected', { code: '08003' });
@@ -331,12 +337,11 @@ export class PostgresProtocolClient {
       if (this.replicationActive) {
         throw new PostgresError('A replication stream is active on this connection', { code: '55000' });
       }
-      if (this.options.replication !== undefined && parameters !== undefined) {
+      if (this.options.replication !== undefined && captured !== undefined) {
         throw new PostgresError('Replication connections only support the simple-query protocol', { code: '0A000' });
       }
-      const extended = parameters !== undefined;
-      if (extended) {
-        await this.sendExtendedQuery(query, parameters ?? []);
+      if (captured !== undefined) {
+        await this.sendExtendedQuery(query, captured);
       } else {
         await this.send(encodeBackendMessage('Q', new BufferWriter(this.wireCodec).writeCString(query).toBuffer()));
       }
@@ -398,16 +403,16 @@ export class PostgresProtocolClient {
     if (this.options.replication !== undefined) {
       throw new PostgresError('Prepared statements are not available on a replication connection', { code: '0A000' });
     }
-    const parameterTypes = options.parameterTypes ?? [];
-    if (parameterTypes.length > 0xffff) {
+    const declaredTypes = options.parameterTypes ?? [];
+    if (declaredTypes.length > 0xffff) {
       throw new PostgresError('Too many query parameters', { code: '54000' });
     }
+    const parameterTypes = [...declaredTypes];
     for (const typeOid of parameterTypes) {
       if (!Number.isSafeInteger(typeOid) || typeOid < 0 || typeOid > 0xffff_ffff) {
         throw new RangeError('Prepared statement parameter type OIDs must be unsigned 32-bit integers');
       }
     }
-    const statementTypes = Object.freeze([...parameterTypes]);
     const name = options.name ?? 'pp_' + String(this.preparedStatementCounter++) + '_' + randomUUID().replace(/-/g, '');
     if (name.length === 0 || name.includes('\0')) {
       throw new TypeError('Prepared statement names must be non-empty and contain no zero byte');
@@ -422,15 +427,20 @@ export class PostgresProtocolClient {
       }
       const parseWriter = new BufferWriter(this.wireCodec).writeCString(name).writeCString(query).writeUInt16(parameterTypes.length);
       for (const typeOid of parameterTypes) parseWriter.writeUInt32(typeOid);
-      await this.send(Buffer.concat([encodeBackendMessage('P', parseWriter.toBuffer()), syncMessage]));
-      await this.readPreparedStatementReady();
+      // Parse can specify only a prefix of the types, or leave individual OIDs for the server to infer.
+      const describe = new BufferWriter(this.wireCodec).writeBytes(Buffer.from('S')).writeCString(name);
+      await this.send(Buffer.concat([
+        encodeBackendMessage('P', parseWriter.toBuffer()), encodeBackendMessage('D', describe.toBuffer()), syncMessage,
+      ]));
+      const statementTypes = await this.readPreparedStatementReady();
       return new PostgresPreparedStatement(
         name,
         query,
         statementTypes,
         (parameters) => {
-          validatePreparedParameters(parameters, statementTypes);
-          return this.executePreparedStatement(name, parameters);
+          const captured = captureParameters(parameters);
+          validatePreparedParameters(captured, statementTypes);
+          return this.executePreparedStatement(name, captured);
         },
         () => this.closePreparedStatement(name),
       );
@@ -448,6 +458,7 @@ export class PostgresProtocolClient {
     if (!this.isConnected) {
       throw new PostgresError('PostgreSQL client is not connected', { code: '08003' });
     }
+    const captured = parameters === undefined ? undefined : captureParameters(parameters);
     return this.enqueue(async () => {
       if (!this.isConnected) {
         throw new PostgresError('PostgreSQL client is not connected', { code: '08003' });
@@ -455,14 +466,14 @@ export class PostgresProtocolClient {
       if (this.replicationActive) {
         throw new PostgresError('A replication stream is active on this connection', { code: '55000' });
       }
-      if (this.options.replication !== undefined && parameters !== undefined) {
+      if (this.options.replication !== undefined && captured !== undefined) {
         throw new PostgresError('Replication connections only support the simple-query protocol', { code: '0A000' });
       }
 
-      if (parameters === undefined) {
+      if (captured === undefined) {
         await this.send(encodeBackendMessage('Q', new BufferWriter(this.wireCodec).writeCString(query).toBuffer()));
       } else {
-        await this.sendExtendedQuery(query, parameters);
+        await this.sendExtendedQuery(query, captured);
       }
 
       const results: MutableQuerySummary[] = [];
@@ -559,9 +570,10 @@ export class PostgresProtocolClient {
 
   async copyFrom(
     query: string,
-    source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+    source: ClientCopySource,
   ): Promise<ClientCopyResult> {
     this.assertCopyAvailable();
+    const captured = captureCopySource(source);
     return this.enqueue(async () => {
       this.assertCopyAvailable();
       let readyForQueryReceived = false;
@@ -581,7 +593,7 @@ export class PostgresProtocolClient {
                 throw new PostgresProtocolError('Received multiple CopyInResponse messages');
               }
               copyResponse = readCopyResponse(message.body);
-              sending = this.sendCopyInput(source, copyController.signal);
+              sending = this.sendCopyInput(captured, copyController.signal);
               void sending.catch(() => this.destroy());
               break;
             case 'C':
@@ -1131,28 +1143,60 @@ export class PostgresProtocolClient {
   }
 
   private async sendCopyInput(
-    source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+    source: AsyncIterable<ClientCopyChunk> | Iterable<ClientCopyChunk>,
     signal: AbortSignal,
   ): Promise<{ readonly cause: unknown } | undefined> {
-    let iterator: AsyncIterator<Uint8Array> | Iterator<Uint8Array> | undefined;
+    let iterator: AsyncIterator<ClientCopyChunk> | Iterator<ClientCopyChunk> | undefined;
     let done = false;
     try {
-      iterator = Symbol.asyncIterator in Object(source)
-        ? (source as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
-        : (source as Iterable<Uint8Array>)[Symbol.iterator]();
+      const asyncSource = Symbol.asyncIterator in source;
+      iterator = asyncSource ? source[Symbol.asyncIterator]() : source[Symbol.iterator]();
+      let text = '';
+      let pulls = 0;
       while (!signal.aborted) {
-        const next = await nextCopyChunk(iterator, signal);
+        // Give socket errors and cancellation a turn even for a producer of empty chunks.
+        if (++pulls === 4096) {
+          pulls = 0;
+          await setImmediate();
+          if (signal.aborted) return undefined;
+        }
+        const next = asyncSource
+          ? await nextCopyChunk(iterator, signal)
+          : (iterator as Iterator<ClientCopyChunk>).next();
         if (next === undefined) {
           return undefined;
         }
         if (next.done) {
           done = true;
+          if (text) await this.sendCopyData(this.wireCodec.encode(text), signal);
           break;
         }
-        if (!(next.value instanceof Uint8Array)) {
-          throw new TypeError('COPY input chunks must be Uint8Array values');
+        const chunk = next.value;
+        if (typeof chunk === 'string') {
+          text += chunk;
+          // Batch synchronous rows. Async producers may wait for a write before yielding again.
+          const batchChars = 16 * 1024;
+          let offset = 0;
+          while (text.length - offset >= (asyncSource ? 1 : batchChars)) {
+            let end = Math.min(offset + batchChars, text.length);
+            const last = text.charCodeAt(end - 1);
+            if (last >= 0xd800 && last <= 0xdbff) end--;
+            if (end === offset) break;
+            await this.sendCopyData(this.wireCodec.encode(text.slice(offset, end)), signal);
+            if (signal.aborted) return undefined;
+            offset = end;
+          }
+          if (offset) text = text.slice(offset);
+        } else if (chunk instanceof Uint8Array) {
+          if (!chunk.length) continue;
+          if (text) {
+            await this.sendCopyData(this.wireCodec.encode(text), signal);
+            text = '';
+          }
+          await this.sendCopyData(chunk, signal);
+        } else {
+          throw new TypeError('COPY input chunks must be strings or Uint8Array values');
         }
-        await this.sendCopyData(next.value, signal);
       }
       if (!signal.aborted) {
         await this.send(encodeBackendMessage('c'));
@@ -1162,12 +1206,7 @@ export class PostgresProtocolClient {
       if (signal.aborted) {
         return undefined;
       }
-      let reason: Buffer;
-      try {
-        reason = new BufferWriter(this.wireCodec).writeCString(copyFailureMessage(cause)).toBuffer();
-      } catch {
-        reason = new BufferWriter(this.wireCodec).writeCString('COPY input failed').toBuffer();
-      }
+      const reason = copyFailureMessage(cause, this.wireCodec, this.maxMessageBytes);
       await this.send(encodeBackendMessage('f', reason));
       return { cause };
     } finally {
@@ -1179,7 +1218,8 @@ export class PostgresProtocolClient {
   }
 
   private async sendCopyData(data: Uint8Array, signal?: AbortSignal): Promise<void> {
-    const bytes = Buffer.from(data);
+    // Each framed message owns its payload. Keep the source view until the next iterator pull.
+    const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     const maxPayloadBytes = this.maxMessageBytes - 4;
     for (let offset = 0; offset < bytes.length; offset += maxPayloadBytes) {
       if (signal?.aborted === true) {
@@ -1247,10 +1287,7 @@ export class PostgresProtocolClient {
     this.unsupportedOptions = Object.freeze(options);
   }
 
-  private async sendExtendedQuery(query: string, parameters: readonly ClientParameter[]): Promise<void> {
-    if (parameters.length > 0xffff) {
-      throw new PostgresError('Too many query parameters', { code: '54000' });
-    }
+  private async sendExtendedQuery(query: string, parameters: readonly CapturedParameter[]): Promise<void> {
     const boundParameters = parameters.map((value) => encodeClientParameter(value, this.wireCodec));
     const typed = boundParameters.some((parameter) => parameter.typeOid !== 0);
     const parseWriter = new BufferWriter(this.wireCodec).writeCString('').writeCString(query);
@@ -1359,9 +1396,7 @@ export class PostgresProtocolClient {
           current.rows.push(readDataRow(message.body, current.columns, message.encoding));
           break;
         case 'C': {
-          const reader = new BufferReader(message.body);
-          const commandTag = reader.readCString();
-          reader.assertDone();
+          const commandTag = readCommandTag(message.body, message.encoding);
           current ??= { columns: [], rows: [] };
           current.commandTag = commandTag;
           const rowCount = commandRowCount(commandTag);
@@ -1408,7 +1443,7 @@ export class PostgresProtocolClient {
 
   private async executePreparedStatement(
     name: string,
-    parameters: readonly ClientParameter[],
+    parameters: readonly CapturedParameter[],
   ): Promise<readonly ClientQueryResult[]> {
     if (!this.isConnected) {
       throw new PostgresError('PostgreSQL client is not connected', { code: '08003' });
@@ -1423,7 +1458,8 @@ export class PostgresProtocolClient {
       if (this.replicationActive) {
         throw new PostgresError('A replication stream is active on this connection', { code: '55000' });
       }
-      const bindMessage = encodeBindMessage(name, parameters, this.wireCodec);
+      const bound = parameters.map((value) => encodeClientParameter(value, this.wireCodec));
+      const bindMessage = encodeBindMessageFromBound(name, bound, this.wireCodec);
       await this.send(Buffer.concat([bindMessage, describeMessage, executeMessage, syncMessage]));
       try {
         return await this.readQueryResults();
@@ -1457,8 +1493,10 @@ export class PostgresProtocolClient {
     });
   }
 
-  private async readPreparedStatementReady(): Promise<void> {
+  private async readPreparedStatementReady(): Promise<readonly number[]> {
     let parseComplete = false;
+    let parameterTypes: readonly number[] | undefined;
+    let described = false;
     let queryError: PostgresError | undefined;
     let readyForQueryReceived = false;
     try {
@@ -1472,6 +1510,25 @@ export class PostgresProtocolClient {
             }
             parseComplete = true;
             break;
+          case 't': {
+            if (!parseComplete || parameterTypes !== undefined) {
+              throw new PostgresProtocolError('Unexpected ParameterDescription while preparing a statement');
+            }
+            const reader = new BufferReader(message.body);
+            const count = reader.readUInt16();
+            parameterTypes = Object.freeze(Array.from({ length: count }, () => reader.readUInt32()));
+            reader.assertDone();
+            break;
+          }
+          case 'T':
+          case 'n':
+            if (parameterTypes === undefined || described) {
+              throw new PostgresProtocolError('Unexpected result description while preparing a statement');
+            }
+            if (message.type === 'T') readRowDescription(message.body, message.encoding);
+            else assertEmpty(message.body);
+            described = true;
+            break;
           case 'E':
             queryError ??= decodeErrorResponse(message.body, message.encoding);
             break;
@@ -1484,11 +1541,11 @@ export class PostgresProtocolClient {
             if (queryError !== undefined) {
               throw queryError;
             }
-            if (!parseComplete) {
+            if (parameterTypes === undefined || !described) {
               this.destroy();
               throw new PostgresProtocolError('Server became ready without completing the prepared statement');
             }
-            return;
+            return parameterTypes;
           default:
             throw new PostgresProtocolError('Unexpected server message while preparing a statement: ' + message.type);
         }
@@ -1783,27 +1840,14 @@ function md5Password(password: string, username: string, salt: Buffer): string {
   return md5ChallengeResponse(createMd5Verifier(password, username), salt);
 }
 
-function encodeClientParameter(value: ClientParameter, encoding: PostgresTextCodec): BoundParameter {
-  if (value === null) {
-    return { value: null, format: 0, typeOid: 0 };
-  }
-  if (isBoundParameter(value)) {
-    if (value.value !== null && !Buffer.isBuffer(value.value)) {
-      throw new TypeError('Bound parameter values must be Buffers or null');
-    }
-    if (value.format !== 0 && value.format !== 1) {
-      throw new TypeError('Bound parameter format must be text (0) or binary (1)');
-    }
-    if (!Number.isSafeInteger(value.typeOid) || value.typeOid < 0 || value.typeOid > 0xffff_ffff) {
-      throw new RangeError('Bound parameter typeOid must be an unsigned 32-bit integer');
-    }
-    return value;
-  }
-  return { value: encoding.encode(parameterToText(value)), format: 0, typeOid: 0 };
+function encodeClientParameter(value: CapturedParameter, encoding: PostgresTextCodec): BoundParameter {
+  if (value === null) return { value: null, format: 0, typeOid: 0 };
+  if (typeof value === 'string') return { value: encoding.encode(value), format: 0, typeOid: 0 };
+  return value;
 }
 
 function validatePreparedParameters(
-  parameters: readonly ClientParameter[],
+  parameters: readonly CapturedParameter[],
   parameterTypes: readonly number[],
 ): void {
   if (parameterTypes.length > 0 && parameters.length !== parameterTypes.length) {
@@ -1811,20 +1855,13 @@ function validatePreparedParameters(
   }
   for (let index = 0; index < parameters.length; index += 1) {
     const parameter = parameters[index];
-    if (parameter === undefined || !isBoundParameter(parameter) || parameter.typeOid === 0) {
+    if (parameter === undefined || parameter === null || typeof parameter === 'string' || parameter.typeOid === 0) {
       continue;
     }
     if (parameterTypes[index] !== parameter.typeOid) {
       throw new TypeError('Prepared statement parameter OIDs are fixed when prepare() is called');
     }
   }
-}
-
-function encodeBindMessage(statementName: string, parameters: readonly ClientParameter[], encoding: PostgresTextCodec): Buffer {
-  if (parameters.length > 0xffff) {
-    throw new PostgresError('Too many query parameters', { code: '54000' });
-  }
-  return encodeBindMessageFromBound(statementName, parameters.map((value) => encodeClientParameter(value, encoding)), encoding);
 }
 
 function encodeBindMessageFromBound(statementName: string, boundParameters: readonly BoundParameter[], encoding: PostgresTextCodec = getPostgresTextCodec('UTF8')): Buffer {
@@ -1850,23 +1887,6 @@ function encodeBindMessageFromBound(statementName: string, boundParameters: read
   }
   bindWriter.writeInt16(0);
   return encodeBackendMessage('B', bindWriter.toBuffer());
-}
-
-function isBoundParameter(value: ClientParameter): value is BoundParameter {
-  return typeof value === 'object' && value !== null && !(value instanceof Date);
-}
-
-function parameterToText(value: Exclude<ClientParameter, BoundParameter | null>): string {
-  if (value instanceof Date) {
-    if (!Number.isFinite(value.getTime())) {
-      throw new TypeError('Invalid Date query parameter');
-    }
-    return value.toISOString();
-  }
-  if (typeof value === 'boolean') {
-    return value ? 'true' : 'false';
-  }
-  return String(value);
 }
 
 function readRowDescription(body: Buffer, encoding: PostgresTextCodec): ClientResultColumn[] {
@@ -1963,19 +1983,31 @@ function copyResult(response: ClientCopyResponse | undefined, commandTag: string
   };
 }
 
-function copyFailureMessage(cause: unknown): string {
-  const message = cause instanceof Error ? cause.message : String(cause);
-  return message.replace(/\0/g, '').slice(0, 1024) || 'COPY input failed';
+function copyFailureMessage(cause: unknown, codec: PostgresTextCodec, maxMessageBytes: number): Buffer {
+  // The server echoes the reason with an error prefix and diagnostic fields.
+  // Reserve room for those bytes so a local failure can still drain to ReadyForQuery.
+  const budget = Math.max(0, maxMessageBytes - 64);
+  try {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    const reason = message.replace(/\0/g, '').slice(0, 1024);
+    if (reason) {
+      const bytes = new BufferWriter(codec).writeCString(reason).toBuffer();
+      if (bytes.length - 1 <= budget) return bytes;
+    }
+  } catch {
+    // The session encoding may not represent the source's diagnostic.
+  }
+  return new BufferWriter(codec).writeCString('COPY input failed'.slice(0, budget)).toBuffer();
 }
 
 async function nextCopyChunk(
-  iterator: AsyncIterator<Uint8Array> | Iterator<Uint8Array>,
+  iterator: AsyncIterator<ClientCopyChunk> | Iterator<ClientCopyChunk>,
   signal: AbortSignal,
-): Promise<IteratorResult<Uint8Array> | undefined> {
+): Promise<IteratorResult<ClientCopyChunk> | undefined> {
   if (signal.aborted) {
     return undefined;
   }
-  const next = Promise.resolve<IteratorResult<Uint8Array>>(iterator.next());
+  const next = Promise.resolve<IteratorResult<ClientCopyChunk>>(iterator.next());
   return new Promise((resolve, reject) => {
     const onAbort = (): void => resolve(undefined);
     signal.addEventListener('abort', onAbort, { once: true });
