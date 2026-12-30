@@ -1458,7 +1458,8 @@ export class PostgresConnection {
   }
 
   private async writeResult(result: QueryResult, formats: readonly WireFormat[], signal: AbortSignal): Promise<void> {
-    const commandTag = commandTagForResult(result);
+    // Validate before describing the result. Streaming SELECTs know their final count only after the last row.
+    commandTagForResult(result);
     const columns = result.columns;
     if (columns !== undefined) {
       await this.send(encodeRowDescription(columns, formats, this.wireCodec), signal);
@@ -1509,7 +1510,7 @@ export class PostgresConnection {
       await batch.flush()?.catch(() => undefined);
       throw cause;
     }
-    const appendComplete = batch.appendMessage(encodeBackendMessage('C', new BufferWriter(this.wireCodec).writeCString(commandTag).toBuffer()));
+    const appendComplete = batch.appendMessage(encodeBackendMessage('C', new BufferWriter(this.wireCodec).writeCString(commandTagForResult(result)).toBuffer()));
     if (appendComplete !== undefined) {
       await appendComplete;
     }

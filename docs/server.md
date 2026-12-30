@@ -141,6 +141,35 @@ const field: FieldValue = {
 For a result with columns, include its **commandTag**. For a result with
 zero columns, the tag defaults to **OK**.
 
+## Serve a Trino or DuckDB result
+
+`toPostgresResult` accepts `{ columns, rows }` from `trino-typescript` or
+`duckdb-typescript`. Columns have a `name` and SQL `type`. Rows can be
+positional arrays or objects keyed by column name. The adapter reads an
+async source on demand and keeps the schema for an empty result.
+
+These callbacks serve a fixed report using a Trino `QueryManager` named
+`queries` and an application session. Pass them to `createPostgresProtocolServer`.
+
+```ts
+import { toPostgresColumns, toPostgresResult } from 'postgres-protocol';
+
+const fields = [{ name: 'id', type: 'BIGINT' }];
+const report = {
+  describe: () => ({ parameterTypes: [], columns: toPostgresColumns(fields) }),
+  execute: async ({ signal }: { signal: AbortSignal }) =>
+    toPostgresResult(await queries.stream('SELECT id FROM orders', session, { signal })),
+};
+```
+
+For DuckDB, return `toPostgresResult(await db.query('SELECT id FROM orders'))`.
+Use `bigint` for wide integers, strings for decimals and `Uint8Array` for bytes.
+Dates use UTC for JavaScript `Date` values. Local timestamps support up to six
+fractional digits. Cast nested values to `VARCHAR` in the query for text output.
+
+PostgreSQL uses `numeric` for unsigned 64-bit and wider integers. The adapter
+supplies text and binary fields and reports the final `SELECT` count.
+
 ### Return integer results
 
 Use JavaScript `bigint` or a safe integer `number` for PostgreSQL `int2`

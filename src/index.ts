@@ -6,6 +6,8 @@ export * from './output.js';
 export { PostgresPreparedStatement, PostgresProtocolClient } from './client.js';
 export { PostgresProtocolPool, PostgresProtocolPoolConnection } from './pool.js';
 export { createPostgresProtocolServer, PostgresProtocolServer } from './server.js';
+export { toPostgresColumns, toPostgresResult } from './sql-result.js';
+export type { SqlColumn, SqlResult } from './sql-rows.js';
 export * from './replication/index.js';
 export type {
   AuthenticationConfig,
