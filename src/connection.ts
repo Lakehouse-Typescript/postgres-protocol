@@ -23,6 +23,7 @@ import type {
   QueryResult,
   QueryRows,
   QueryRow,
+  ResultColumn,
   ScramVerifier,
   ServerQueryResult,
   SessionContext,
@@ -61,7 +62,8 @@ class OutputBatch {
     private readonly encoding: PostgresTextCodec,
   ) {}
 
-  appendRow(row: QueryRow, columnCount: number, formats: readonly WireFormat[]): Promise<void> | undefined {
+  appendRow(row: QueryRow, columns: readonly ResultColumn[], formats: readonly WireFormat[]): Promise<void> | undefined {
+    const columnCount = columns.length;
     if (this.encoding.name === 'UTF8' && columnCount === 1 && row.length === 1 && (formats.length === 0 || formats.length === 1) && (formats[0] ?? 0) === 0) {
       const value = row[0];
       if (value === undefined) {
@@ -74,11 +76,11 @@ class OutputBatch {
         return this.appendSingleColumnText(value);
       }
     }
-    const messageLength = dataRowMessageLength(row, columnCount, formats, this.encoding);
+    const messageLength = dataRowMessageLength(row, columns, formats, this.encoding);
     if (messageLength > this.buffer.length) {
       const sendRow = (): Promise<void> => {
         const message = Buffer.allocUnsafe(messageLength);
-        encodeDataRowInto(message, 0, row, columnCount, formats, messageLength, this.encoding);
+        encodeDataRowInto(message, 0, row, columns, formats, messageLength, this.encoding);
         return this.send(message);
       };
       const flush = this.flush();
@@ -88,11 +90,11 @@ class OutputBatch {
       const flush = this.flush();
       if (flush !== undefined) {
         return flush.then(async () => {
-          await this.appendEncodedRow(row, columnCount, formats, messageLength);
+          await this.appendEncodedRow(row, columns, formats, messageLength);
         });
       }
     }
-    return this.appendEncodedRow(row, columnCount, formats, messageLength);
+    return this.appendEncodedRow(row, columns, formats, messageLength);
   }
 
   appendMessage(message: Buffer): Promise<void> | undefined {
@@ -116,11 +118,11 @@ class OutputBatch {
 
   private appendEncodedRow(
     row: QueryRow,
-    columnCount: number,
+    columns: readonly ResultColumn[],
     formats: readonly WireFormat[],
     messageLength: number,
   ): Promise<void> | undefined {
-    encodeDataRowInto(this.buffer, this.bufferedBytes, row, columnCount, formats, messageLength, this.encoding);
+    encodeDataRowInto(this.buffer, this.bufferedBytes, row, columns, formats, messageLength, this.encoding);
     this.bufferedBytes += messageLength;
     if (this.bufferedBytes === this.buffer.length) {
       return this.flush();
@@ -1239,8 +1241,8 @@ export class PostgresConnection {
     if (result === undefined || isCopyResult(result) || rows === undefined) {
       throw new PostgresError('Portal has no execution result');
     }
-    const columnCount = result.columns?.length ?? 0;
-    const formats = result.columns === undefined ? [] : expandFormats(portal.resultFormats, columnCount);
+    const columns = result.columns ?? [];
+    const formats = result.columns === undefined ? [] : expandFormats(portal.resultFormats, columns.length);
     const batch = new OutputBatch((data) => this.send(data, signal), this.wireCodec);
     let sent = 0;
     try {
@@ -1263,7 +1265,7 @@ export class PostgresConnection {
         if (row === undefined) {
           throw new PostgresError('Query row iterator returned no row');
         }
-        const append = batch.appendRow(row, columnCount, formats);
+        const append = batch.appendRow(row, columns, formats);
         if (append !== undefined) {
           await append;
         }
@@ -1464,7 +1466,7 @@ export class PostgresConnection {
     const batch = new OutputBatch((data) => this.send(data, signal), this.wireCodec);
     let finished = false;
     try {
-      const columnCount = columns?.length ?? 0;
+      const resultColumns = columns ?? [];
       const resultFormats = columns === undefined ? [] : formats;
       if (Array.isArray(result.rows)) {
         for (const row of result.rows) {
@@ -1474,7 +1476,7 @@ export class PostgresConnection {
           if (row === undefined) {
             throw new PostgresError('Query row iterator returned no row');
           }
-          const append = batch.appendRow(row, columnCount, resultFormats);
+          const append = batch.appendRow(row, resultColumns, resultFormats);
           if (append !== undefined) {
             await append;
           }
@@ -1492,7 +1494,7 @@ export class PostgresConnection {
             if (next.value === undefined) {
               throw new PostgresError('Query row iterator returned no row');
             }
-            const append = batch.appendRow(next.value, columnCount, resultFormats);
+            const append = batch.appendRow(next.value, resultColumns, resultFormats);
             if (append !== undefined) {
               await append;
             }

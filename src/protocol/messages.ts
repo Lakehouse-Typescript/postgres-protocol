@@ -155,21 +155,24 @@ export function encodeRowDescription(columns: readonly ResultColumn[], formats: 
       .writeUInt32(column.tableOid ?? 0)
       .writeInt16(column.attributeNumber ?? 0)
       .writeUInt32(column.typeOid ?? 25)
-      .writeInt16(column.typeSize ?? -1)
+      .writeInt16(column.typeSize ?? integerSize(column.typeOid) ?? -1)
       .writeInt32(column.typeModifier ?? -1)
       .writeInt16(expanded[index] ?? 0);
   });
   return encodeBackendMessage('T', writer.toBuffer());
 }
 
-export function encodeDataRow(row: QueryRow, columnCount: number, formats: readonly WireFormat[], encoding: PostgresTextCodec = utf8Codec): Buffer {
-  const messageLength = dataRowMessageLength(row, columnCount, formats, encoding);
+type RowDescription = number | readonly ResultColumn[];
+
+export function encodeDataRow(row: QueryRow, columns: RowDescription, formats: readonly WireFormat[], encoding: PostgresTextCodec = utf8Codec): Buffer {
+  const messageLength = dataRowMessageLength(row, columns, formats, encoding);
   const message = Buffer.allocUnsafe(messageLength);
-  encodeDataRowInto(message, 0, row, columnCount, formats, messageLength, encoding);
+  encodeDataRowInto(message, 0, row, columns, formats, messageLength, encoding);
   return message;
 }
 
-export function dataRowMessageLength(row: QueryRow, columnCount: number, formats: readonly WireFormat[], encoding: PostgresTextCodec = utf8Codec): number {
+export function dataRowMessageLength(row: QueryRow, columns: RowDescription, formats: readonly WireFormat[], encoding: PostgresTextCodec = utf8Codec): number {
+  const columnCount = typeof columns === 'number' ? columns : columns.length;
   if (row.length !== columnCount) {
     throw new PostgresError('Query row does not match its result description');
   }
@@ -189,8 +192,14 @@ export function dataRowMessageLength(row: QueryRow, columnCount: number, formats
       messageLength += 4;
       continue;
     }
-    const field = encodedField(value, formatAt(formats, index));
-    messageLength += 4 + encodedFieldLength(field, encoding);
+    const format = formatAt(formats, index);
+    const oid = typeof columns === 'number' ? undefined : columns[index]?.typeOid ?? 25;
+    if (typeof value === 'bigint' || typeof value === 'number') {
+      const width = checkedIntegerSize(value, oid);
+      messageLength += 4 + (format === 1 ? width : encodedFieldLength(String(value), encoding));
+      continue;
+    }
+    messageLength += 4 + encodedFieldLength(encodedField(value, format, oid), encoding);
   }
   return messageLength;
 }
@@ -199,12 +208,12 @@ export function encodeDataRowInto(
   target: Buffer,
   offset: number,
   row: QueryRow,
-  columnCount: number,
+  columns: RowDescription,
   formats: readonly WireFormat[],
   messageLength: number | undefined = undefined,
   encoding: PostgresTextCodec = utf8Codec,
 ): number {
-  messageLength ??= dataRowMessageLength(row, columnCount, formats, encoding);
+  messageLength ??= dataRowMessageLength(row, columns, formats, encoding);
   if (!Number.isSafeInteger(offset) || offset < 0 || target.length - offset < messageLength) {
     throw new RangeError('DataRow target buffer is too small');
   }
@@ -222,7 +231,26 @@ export function encodeDataRowInto(
       cursor += 4;
       continue;
     }
-    const field = encodedField(value, formatAt(formats, index));
+    const format = formatAt(formats, index);
+    const oid = typeof columns === 'number' ? undefined : columns[index]?.typeOid ?? 25;
+    let field: string | Buffer;
+    if (typeof value === 'bigint' || typeof value === 'number') {
+      if (format === 1) {
+        // Write network byte order directly into the batch, including the length prefix.
+        const width = checkedIntegerSize(value, oid);
+        target.writeInt32BE(width, cursor);
+        if (width === 8) {
+          target.writeBigInt64BE(BigInt(value), cursor + 4);
+        } else {
+          target.writeIntBE(Number(value), cursor + 4, width);
+        }
+        cursor += 4 + width;
+        continue;
+      }
+      field = String(value);
+    } else {
+      field = encodedField(value, format, oid);
+    }
     const length = encodedFieldLength(field, encoding);
     target.writeInt32BE(length, cursor);
     cursor += 4;
@@ -239,12 +267,38 @@ function formatAt(formats: readonly WireFormat[], index: number): WireFormat {
   return formats.length === 1 ? formats[0] ?? 0 : formats[index] ?? 0;
 }
 
-function encodedField(value: Exclude<QueryValue, null>, format: WireFormat): string | Buffer {
+function integerSize(oid: number | undefined): 2 | 4 | 8 | undefined {
+  switch (oid) {
+    case 20: return 8;
+    case 21: return 2;
+    case 23: return 4;
+    default: return undefined;
+  }
+}
+
+function checkedIntegerSize(value: number | bigint, oid: number | undefined): 2 | 4 | 8 {
+  const width = integerSize(oid);
+  if (width === undefined) {
+    throw new PostgresError('Integer results require an int2, int4 or int8 column', { code: '42804' });
+  }
+  if (
+    (typeof value === 'number' && !Number.isSafeInteger(value)) ||
+    (width === 2 && (value < -32768 || value > 32767)) ||
+    (width === 4 && (value < -2147483648 || value > 2147483647)) ||
+    (width === 8 && typeof value === 'bigint' && (value < -9223372036854775808n || value > 9223372036854775807n))
+  ) {
+    throw new PostgresError('Integer result is outside its exact range', { code: '22003' });
+  }
+  return width;
+}
+
+function encodedField(value: Exclude<QueryValue, null | number | bigint>, format: WireFormat, oid: number | undefined): string | Buffer {
   if (Buffer.isBuffer(value)) {
     return value;
   }
   if (typeof value === 'string') {
-    if (format === 1) {
+    // The binary representations of text, varchar and bpchar use the client encoding.
+    if (format === 1 && oid !== 25 && oid !== 1043 && oid !== 1042) {
       throw new PostgresError('Binary result format requires binary field values', { code: '0A000' });
     }
     return value;

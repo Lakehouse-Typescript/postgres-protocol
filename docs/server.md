@@ -141,6 +141,31 @@ const field: FieldValue = {
 For a result with columns, include its **commandTag**. For a result with
 zero columns, the tag defaults to **OK**.
 
+### Return integer results
+
+Use JavaScript `bigint` or a safe integer `number` for PostgreSQL `int2`
+(OID 21), `int4` (OID 23) and `int8` (OID 20). The server derives the column
+size from the OID, checks the signed range and writes decimal text or
+big-endian bytes according to the client's Bind request. Use `bigint` for
+the full 64-bit range.
+
+~~~ts
+const columns = [
+  { name: 'city', typeOid: 25 },
+  { name: 'bucket', typeOid: 23 },
+  { name: 'cents', typeOid: 20 },
+];
+const result = {
+  columns,
+  rows: [['Zürich', 5, 9007199254740993n], ['東京', 6, null]],
+  commandTag: 'SELECT 2',
+};
+~~~
+
+String fields for `text`, `varchar` and `bpchar` use the session encoding in
+both formats. For low-level encoding, pass the same column definitions to
+`encodeDataRow(row, columns, formats)` so it can choose each integer width.
+
 ## Describe extended queries
 
 PostgreSQL drivers ask for parameter types and result columns before running

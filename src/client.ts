@@ -403,6 +403,16 @@ export class PostgresProtocolClient {
     if (this.options.replication !== undefined) {
       throw new PostgresError('Prepared statements are not available on a replication connection', { code: '0A000' });
     }
+    const requestedFormats = options.resultFormats ?? [];
+    if (requestedFormats.length > 0xffff) {
+      throw new PostgresError('Too many result formats', { code: '54000' });
+    }
+    const resultFormats = [...requestedFormats];
+    for (const format of resultFormats) {
+      if (format !== 0 && format !== 1) {
+        throw new TypeError('Result format must be text (0) or binary (1)');
+      }
+    }
     const declaredTypes = options.parameterTypes ?? [];
     if (declaredTypes.length > 0xffff) {
       throw new PostgresError('Too many query parameters', { code: '54000' });
@@ -440,7 +450,7 @@ export class PostgresProtocolClient {
         (parameters) => {
           const captured = captureParameters(parameters);
           validatePreparedParameters(captured, statementTypes);
-          return this.executePreparedStatement(name, captured);
+          return this.executePreparedStatement(name, captured, resultFormats);
         },
         () => this.closePreparedStatement(name),
       );
@@ -1444,6 +1454,7 @@ export class PostgresProtocolClient {
   private async executePreparedStatement(
     name: string,
     parameters: readonly CapturedParameter[],
+    resultFormats: readonly WireFormat[],
   ): Promise<readonly ClientQueryResult[]> {
     if (!this.isConnected) {
       throw new PostgresError('PostgreSQL client is not connected', { code: '08003' });
@@ -1459,7 +1470,7 @@ export class PostgresProtocolClient {
         throw new PostgresError('A replication stream is active on this connection', { code: '55000' });
       }
       const bound = parameters.map((value) => encodeClientParameter(value, this.wireCodec));
-      const bindMessage = encodeBindMessageFromBound(name, bound, this.wireCodec);
+      const bindMessage = encodeBindMessageFromBound(name, bound, this.wireCodec, resultFormats);
       await this.send(Buffer.concat([bindMessage, describeMessage, executeMessage, syncMessage]));
       try {
         return await this.readQueryResults();
@@ -1864,7 +1875,12 @@ function validatePreparedParameters(
   }
 }
 
-function encodeBindMessageFromBound(statementName: string, boundParameters: readonly BoundParameter[], encoding: PostgresTextCodec = getPostgresTextCodec('UTF8')): Buffer {
+function encodeBindMessageFromBound(
+  statementName: string,
+  boundParameters: readonly BoundParameter[],
+  encoding: PostgresTextCodec,
+  resultFormats: readonly WireFormat[] = [],
+): Buffer {
   const formats = new Set(boundParameters.map((parameter) => parameter.format));
   const bindWriter = new BufferWriter(encoding)
     .writeCString('')
@@ -1885,7 +1901,10 @@ function encodeBindMessageFromBound(statementName: string, boundParameters: read
       bindWriter.writeInt32(parameter.value.length).writeBytes(parameter.value);
     }
   }
-  bindWriter.writeInt16(0);
+  bindWriter.writeUInt16(resultFormats.length);
+  for (const format of resultFormats) {
+    bindWriter.writeInt16(format);
+  }
   return encodeBackendMessage('B', bindWriter.toBuffer());
 }
 

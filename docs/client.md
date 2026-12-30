@@ -199,6 +199,32 @@ in the same round trip. For example, preparing `SELECT $1::int4, $2::text`
 with `parameterTypes: [23]` gives `statement.parameterTypes` of `[23, 25]`.
 Use those resolved OIDs when binding binary values.
 
+### Read binary results
+
+Set `resultFormats` when preparing a statement. Use `[1]` for binary on every
+column or supply one code per column. Code `0` selects text and code `1`
+selects binary. The default is text. Each execution uses the selected formats
+and returns SQL nulls as `null`.
+
+~~~ts
+const statement = await client.prepare(
+  'SELECT $1::text AS city, $2::bigint AS cents',
+  { resultFormats: [0, 1] },
+);
+try {
+  const [result] = await statement.execute(['Zürich', 9007199254740993n]);
+  const amount = result?.rows[0]?.[1];
+  if (Buffer.isBuffer(amount)) {
+    console.log(amount.readBigInt64BE()); // 9007199254740993n
+  }
+} finally {
+  await statement.close();
+}
+~~~
+
+Use the column's `format` and `typeOid` to select a decoder. A binary field
+arrives as a `Buffer` containing PostgreSQL's bytes for that type.
+
 ## Stream query rows
 
 **query()** buffers all rows. Use **queryStream()** when you want to process

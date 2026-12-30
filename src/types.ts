@@ -114,7 +114,7 @@ export interface FieldValue {
   readonly binary?: Buffer;
 }
 
-export type QueryValue = string | Buffer | FieldValue | null;
+export type QueryValue = string | number | bigint | Buffer | FieldValue | null;
 export type QueryRow = readonly QueryValue[];
 export type QueryRows = readonly QueryRow[] | AsyncIterable<QueryRow>;
 
@@ -272,6 +272,8 @@ export interface PostgresProtocolClientOptions {
 export interface PostgresPreparedStatementOptions {
   readonly name?: string;
   readonly parameterTypes?: readonly number[];
+  /** Bind result formats. Use one code for every column or one per column. */
+  readonly resultFormats?: readonly WireFormat[];
 }
 
 export interface PostgresProtocolPoolOptions extends PostgresProtocolClientOptions {
