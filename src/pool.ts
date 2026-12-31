@@ -18,6 +18,7 @@ interface PoolWaiter {
   readonly resolve: (connection: PostgresProtocolPoolConnection) => void;
   readonly reject: (error: Error) => void;
   timeout?: ReturnType<typeof setTimeout>;
+  startup?: AbortController;
 }
 
 interface IdleClient {
@@ -126,7 +127,8 @@ export class PostgresProtocolPool {
   private readonly acquireTimeoutMs: number;
   private readonly idleClients: IdleClient[] = [];
   private readonly busyClients = new Set<PostgresProtocolClient>();
-  private readonly waiters: PoolWaiter[] = [];
+  private readonly waiters: (PoolWaiter | undefined)[] = [];
+  private waiterHead = 0;
   private readonly pendingWaiters = new Set<PoolWaiter>();
   private total = 0;
   private closed = false;
@@ -164,7 +166,7 @@ export class PostgresProtocolPool {
   }
 
   get waitingCount(): number {
-    return this.waiters.reduce((count, waiter) => count + (waiter.active ? 1 : 0), 0);
+    return this.waiters.reduce((count, waiter) => count + (waiter?.active ? 1 : 0), 0);
   }
 
   async connect(): Promise<PostgresProtocolPoolConnection> {
@@ -178,6 +180,7 @@ export class PostgresProtocolPool {
           if (!this.finishWaiter(waiter)) {
             return;
           }
+          waiter.startup?.abort();
           reject(new PostgresError('Timed out waiting for a PostgreSQL pool connection', { code: '08001' }));
           this.drainWaiters();
         }, this.acquireTimeoutMs);
@@ -276,10 +279,12 @@ export class PostgresProtocolPool {
     });
     for (const waiter of this.pendingWaiters) {
       if (this.finishWaiter(waiter)) {
+        waiter.startup?.abort();
         waiter.reject(poolClosedError());
       }
     }
     this.waiters.length = 0;
+    this.waiterHead = 0;
     const idleClients = this.idleClients.splice(0);
     for (const entry of idleClients) {
       clearTimeout(entry.timeout);
@@ -296,9 +301,13 @@ export class PostgresProtocolPool {
     if (this.closed) {
       return;
     }
-    for (;;) {
-      const waiter = this.takeWaiter();
-      if (waiter === undefined) {
+    while (this.waiterHead < this.waiters.length) {
+      const waiter = this.waiters[this.waiterHead]!;
+      if (!waiter.active) {
+        this.advanceWaiter();
+        continue;
+      }
+      if (this.idleClients.length === 0 && this.total >= this.max) {
         return;
       }
       const idle = this.idleClients.pop();
@@ -307,24 +316,34 @@ export class PostgresProtocolPool {
         if (!idle.client.isConnected) {
           idle.client.destroy();
           this.total -= 1;
-          this.waiters.unshift(waiter);
           continue;
         }
+        this.advanceWaiter();
         this.assignWaiter(waiter, idle.client);
         continue;
       }
-      if (this.total >= this.max) {
-        this.waiters.unshift(waiter);
-        return;
-      }
+      this.advanceWaiter();
       this.total += 1;
       void this.openClient(waiter);
     }
   }
 
+  // Avoid moving the entire queue on each checkout while the pool is saturated.
+  private advanceWaiter(): void {
+    this.waiters[this.waiterHead++] = undefined;
+    if (this.waiterHead === this.waiters.length) {
+      this.waiters.length = 0;
+      this.waiterHead = 0;
+    } else if (this.waiterHead >= 1024 && this.waiterHead * 2 >= this.waiters.length) {
+      this.waiters.splice(0, this.waiterHead);
+      this.waiterHead = 0;
+    }
+  }
+
   private async openClient(waiter: PoolWaiter): Promise<void> {
+    waiter.startup = new AbortController();
     try {
-      const client = await PostgresProtocolClient.connect(this.clientOptions);
+      const client = await PostgresProtocolClient.connect(this.clientOptions, waiter.startup.signal);
       if (this.closed || !waiter.active) {
         await this.closeClient(client);
         this.total -= 1;
@@ -340,15 +359,6 @@ export class PostgresProtocolPool {
     } finally {
       this.drainWaiters();
       this.resolveEndIfClosed();
-    }
-  }
-
-  private takeWaiter(): PoolWaiter | undefined {
-    for (;;) {
-      const waiter = this.waiters.shift();
-      if (waiter === undefined || waiter.active) {
-        return waiter;
-      }
     }
   }
 

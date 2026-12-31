@@ -26,6 +26,10 @@ defaults to the user name. Set **socketPath** to connect through a Unix
 socket. You can also set **host** to a Unix socket directory; the client
 uses PostgreSQL's standard socket filename for the selected port.
 
+Pass an **AbortSignal** as the second argument to **PostgresProtocolClient.connect**
+to cancel startup. For example, `PostgresProtocolClient.connect(options, AbortSignal.timeout(5000))`
+allows five seconds to connect. The signal has no effect after the client is ready.
+
 The **ssl** option accepts:
 
 - **true** to require TLS and verify the server certificate.
@@ -300,6 +304,12 @@ work.
 
 The pool opens up to 10 connections by default. **max** sets the limit.
 **idleTimeoutMs** and **acquireTimeoutMs** default to 30 seconds.
+The checkout deadline covers both the queue and connection startup. If it
+expires, the pool rejects the checkout with **08001** and closes any connection
+still opening for it. Set **acquireTimeoutMs** to zero to disable this deadline.
+
+**pool.end()** rejects queued and opening checkouts with **08003**, cancels
+unfinished connections and waits for borrowers to release their connections.
 
 Use **pool.query()** for a query that can use any available connection. Use
 **withConnection()** when several commands must share the same session, such

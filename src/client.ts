@@ -89,6 +89,11 @@ interface ClientCancelKey {
   readonly secretKey: Buffer;
 }
 
+interface ConnectionAttempt {
+  readonly signal: AbortSignal;
+  current?: Socket | PostgresProtocolClient;
+}
+
 interface QueuedBackendMessage {
   readonly message: BackendMessage;
   readonly size: number;
@@ -226,21 +231,50 @@ export class PostgresProtocolClient {
     });
   }
 
-  static async connect(options: PostgresProtocolClientOptions): Promise<PostgresProtocolClient> {
+  /** The optional signal cancels startup only. It never closes a connected client. */
+  static async connect(options: PostgresProtocolClientOptions, signal?: AbortSignal): Promise<PostgresProtocolClient> {
     validateOptions(options);
+    if (signal === undefined) {
+      return this.connectWithRetry(options);
+    }
+    signal.throwIfAborted();
+    const attempt: ConnectionAttempt = { signal };
+    // Close the active transport and stop waiting even if a startup callback is still pending.
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        attempt.current?.destroy();
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.connectWithRetry(options, attempt)
+        .finally(() => signal.removeEventListener('abort', onAbort))
+        .then(resolve, reject);
+    });
+  }
+
+  private static async connectWithRetry(
+    options: PostgresProtocolClientOptions, attempt?: ConnectionAttempt,
+  ): Promise<PostgresProtocolClient> {
     try {
-      return await this.connectOnce(options);
+      return await this.connectOnce(options, attempt);
     } catch (cause) {
-      if (!(cause instanceof OAuthDiscoveryError) || options.oauth === undefined) throw cause;
+      if (!(cause instanceof OAuthDiscoveryError) || options.oauth === undefined) {
+        throw cause;
+      }
+      attempt?.signal.throwIfAborted();
       const token = await options.oauth.getToken({ user: options.user, ...cause.discovery });
-      if (token === null) throw new PostgresError('OAuth provider did not return a bearer token', { code: '28000', severity: 'FATAL' });
+      if (token === null) {
+        throw new PostgresError('OAuth provider did not return a bearer token', { code: '28000', severity: 'FATAL' });
+      }
       validateBearerToken(token);
-      return this.connectOnce(options, token);
+      return this.connectOnce(options, attempt, token);
     }
   }
 
-  private static async connectOnce(options: PostgresProtocolClientOptions, oauthToken?: string): Promise<PostgresProtocolClient> {
-    const client = await this.openTransport(options, oauthToken);
+  private static async connectOnce(
+    options: PostgresProtocolClientOptions, attempt?: ConnectionAttempt, oauthToken?: string,
+  ): Promise<PostgresProtocolClient> {
+    const client = await this.openTransport(options, attempt, oauthToken);
     try {
       try {
         await client.initializeStartup();
@@ -257,17 +291,24 @@ export class PostgresProtocolClient {
   }
 
   private static async openTransport(
-    options: PostgresProtocolClientOptions, oauthToken?: string, skipGss = false,
+    options: PostgresProtocolClientOptions, attempt?: ConnectionAttempt, oauthToken?: string, skipGss = false,
   ): Promise<PostgresProtocolClient> {
+    attempt?.signal.throwIfAborted();
     const socket = createClientSocket(options);
+    if (attempt) {
+      attempt.current = socket;
+    }
     socket.setNoDelay(true);
     const timeout = options.connectionTimeoutMs ?? 10_000;
     if (timeout > 0) {
       socket.setTimeout(timeout, () => socket.destroy(new Error('PostgreSQL connection timed out')));
     }
     try {
-      await once(socket, 'connect');
+      await once(socket, 'connect', { signal: attempt?.signal });
       const client = new PostgresProtocolClient(socket, options, oauthToken);
+      if (attempt) {
+        attempt.current = client;
+      }
       try {
         let encrypted = false;
         if (!skipGss) {
@@ -277,7 +318,7 @@ export class PostgresProtocolClient {
             if (!(cause instanceof GssNegotiationFailure)) throw cause;
             if (options.gssEncryption?.mode !== 'prefer') throw cause.reason;
             client.destroy();
-            return await this.openTransport(options, oauthToken, true);
+            return await this.openTransport(options, attempt, oauthToken, true);
           }
         }
         if (!encrypted) await client.negotiateTls();
