@@ -1104,11 +1104,10 @@ export class PostgresConnection {
         }
       }, portal.queryController);
     } catch (cause) {
-      const error = toError(cause);
-      if (error instanceof PostgresError && error.code === '57014') {
-        this.portals.delete(portalName);
-        await closePortal(portal, false);
-      }
+      // A retry must never resume a cached result that failed validation or streaming.
+      this.portals.delete(portalName);
+      const canceled = cause instanceof PostgresError && cause.code === '57014';
+      await closePortal(portal, !canceled);
       throw cause;
     }
   }
@@ -1229,7 +1228,12 @@ export class PostgresConnection {
     for (let index = 0; index < described.length; index += 1) {
       const expected = described[index];
       const column = actual[index];
-      if (expected === undefined || column === undefined || expected.name !== column.name || (expected.typeOid ?? 25) !== (column.typeOid ?? 25)) {
+      if (
+        expected === undefined || column === undefined ||
+        expected.name !== column.name ||
+        (expected.typeOid ?? 25) !== (column.typeOid ?? 25) ||
+        (expected.typeModifier ?? -1) !== (column.typeModifier ?? -1)
+      ) {
         throw new PostgresError('Query result columns do not match the portal description');
       }
     }

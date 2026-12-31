@@ -204,7 +204,13 @@ when the query returns rows, column metadata.
 
 Return the result columns from **describe** so the client receives a
 **RowDescription** before the first row. Include a PostgreSQL type OID for
-each result column; for example, OID 25 is **text**.
+each result column. OID 25 is **text**.
+
+The columns returned by **execute** must match **describe** in count, order,
+name, type OID and type modifier. An omitted modifier is equivalent to `-1`.
+For example, changing `DECIMAL(6,2)` to `DECIMAL(6,3)` changes the scale even
+though both use OID 1700. The server rejects the mismatch before reading rows
+and closes the failed portal.
 
 The **describe** callback is optional and applies only to extended queries.
 When you omit it, the server runs the bound query when the client asks to

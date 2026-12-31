@@ -95,6 +95,40 @@ test('SQL results retain column metadata and final counts across simple and bina
   await statement.close();
 });
 
+test('prepared SQL results reject changes in decimal scale or timestamp precision', async (t) => {
+  const fields = (amount, at) => [{ name: 'amount', type: amount }, { name: 'at', type: at }];
+  const expected = fields('DECIMAL(6,2)', 'TIMESTAMP(0)');
+  let actual = fields('DECIMAL(6,3)', 'TIMESTAMP(0)');
+  let reads = 0;
+  const server = createPostgresProtocolServer({
+    port: 0,
+    authentication: { mode: 'trust' },
+    describe: () => ({ parameterTypes: [], columns: toPostgresColumns(expected) }),
+    execute: () => toPostgresResult({
+      columns: actual,
+      rows: (async function* () {
+        reads++;
+        yield ['1.23', '2000-01-01 00:00:00'];
+      })(),
+    }),
+  });
+  const { port } = await server.listen();
+  t.after(() => server.close());
+  const client = await PostgresProtocolClient.connect({ port, user: 'reader' });
+  t.after(() => client.close());
+  const statement = await client.prepare('report', { resultFormats: [0, 1] });
+  await assert.rejects(statement.execute(), /do not match the portal description/);
+  actual = fields('DECIMAL(6,2)', 'TIMESTAMP(6)');
+  await assert.rejects(statement.execute(), /do not match the portal description/);
+  assert.equal(reads, 0);
+
+  actual = expected;
+  const [result] = await statement.execute();
+  assert.equal(result.rows[0][0], '1.23');
+  assert.equal(result.rows[0][1].readBigInt64BE(), 0n);
+  await statement.close();
+});
+
 test('SQL numeric groups preserve trailing scale, zero and whole powers of ten', async () => {
   const result = toPostgresResult({
     columns: [{ name: 'n', type: 'DECIMAL(17, 5)' }],

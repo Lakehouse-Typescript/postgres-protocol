@@ -129,6 +129,59 @@ test('simple queries preserve named portals from unnamed statements in a transac
   }
 });
 
+test('prepared results treat omitted type modifiers as -1', async (t) => {
+  const server = serverWith({
+    describe: () => ({ parameterTypes: [], columns: [{ name: 'v' }] }),
+    execute: () => ({ columns: [{ name: 'v', typeModifier: -1 }], rows: [['ok']], commandTag: 'SELECT 1' }),
+  });
+  const port = await listen(server);
+  t.after(() => server.close());
+  const client = await connect(port);
+  t.after(() => client.close());
+  assert.deepEqual((await client.query('select', []))[0].rows, [['ok']]);
+});
+
+test('a failed Execute closes its named portal even in a transaction', { timeout: 5000 }, async () => {
+  let reads = 0;
+  let closes = 0;
+  const server = serverWith({
+    describe: () => ({ parameterTypes: [], columns: [{ name: 'expected' }] }),
+    execute: ({ input }) => input.query === 'begin'
+      ? { commandTag: 'BEGIN', transactionStatus: 'T' }
+      : {
+        columns: [{ name: 'actual' }],
+        commandTag: 'SELECT 1',
+        rows: {
+          [Symbol.asyncIterator]() { return this; },
+          async next() { return { done: reads++ > 0, value: ['unexpected'] }; },
+          async return() { closes++; return { done: true }; },
+        },
+      },
+  });
+  let raw;
+  try {
+    raw = await rawConnection(await listen(server));
+    await raw.throughReady();
+    raw.socket.write(query('begin'));
+    await raw.throughReady();
+    raw.socket.write(Buffer.concat([parse('s', 'select'), bind('p', 's'), describe('p'), execute('p'), sync]));
+    const failed = await raw.throughReady();
+    assert.deepEqual(failed.map(({ type }) => type), ['1', '2', 'T', 'E', 'Z']);
+    assert.match(decodeErrorResponse(failed[3].body).message, /do not match the portal description/);
+    assert.equal(failed[4].body.toString(), 'E');
+    raw.socket.write(Buffer.concat([execute('p'), sync]));
+    const retry = await raw.throughReady();
+    assert.deepEqual(retry.map(({ type }) => type), ['E', 'Z']);
+    assert.equal(decodeErrorResponse(retry[0].body).code, '34000');
+    assert.equal(reads, 0);
+    assert.equal(closes, 1);
+  } finally {
+    raw?.reader.detach();
+    raw?.socket.destroy();
+    await server.close();
+  }
+});
+
 test('unsupported startup encoding is fatal', { timeout: 5000 }, async () => {
   const server = serverWith();
   let raw;
