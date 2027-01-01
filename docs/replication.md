@@ -149,7 +149,7 @@ can resend recent changes after a server crash, so make destination writes
 idempotent or track LSNs to identify changes that were already applied.
 The stream sends updates in call order. Each update is checked against the
 last successful send. A keepalive reply waits for earlier updates and uses
-their latest acknowledged positions. After a transport failure, reconnect
+their latest acknowledged positions. When the transport disconnects, reconnect
 and resume from your durable checkpoint.
 
 Call **sendHotStandbyFeedback()** to send xmin feedback when your consumer

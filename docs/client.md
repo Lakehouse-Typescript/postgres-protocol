@@ -28,7 +28,7 @@ uses PostgreSQL's standard socket filename for the selected port.
 
 Pass an **AbortSignal** as the second argument to **PostgresProtocolClient.connect**
 to cancel startup. For example, `PostgresProtocolClient.connect(options, AbortSignal.timeout(5000))`
-allows five seconds to connect. The signal has no effect after the client is ready.
+allows five seconds to connect. The signal applies until the client is ready.
 
 The **ssl** option accepts:
 

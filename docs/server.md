@@ -231,7 +231,7 @@ format or null.
 Return a COPY result from **execute** to handle `COPY FROM STDIN` or
 `COPY TO STDOUT`. For input, each **write** call receives a chunk of bytes.
 Chunks can cross row boundaries. **finish** returns the PostgreSQL command tag,
-such as `COPY 42`. **abort** can release resources after a failure.
+such as `COPY 42`. **abort** releases resources when a transfer ends early.
 
 ~~~ts
 return {
