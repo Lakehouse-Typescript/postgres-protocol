@@ -119,15 +119,31 @@ export function encodeParameterStatus(name: string, value: string, encoding: Pos
   return encodeBackendMessage('S', new BufferWriter(encoding).writeCString(name).writeCString(value).toBuffer());
 }
 
+// Both description messages start with a tag, a length including itself, and a field count.
+function descriptionMessage(tag: 't' | 'T', count: number, payloadLength: number): Buffer {
+  const message = Buffer.allocUnsafe(7 + payloadLength);
+  message[0] = tag.charCodeAt(0);
+  message.writeInt32BE(message.length - 1, 1);
+  message.writeUInt16BE(count, 5);
+  return message;
+}
+
 export function encodeParameterDescription(parameterTypes: readonly number[]): Buffer {
   if (parameterTypes.length > 0xffff) {
     throw new PostgresError('Too many query parameters', { code: '54000' });
   }
-  const writer = new BufferWriter().writeUInt16(parameterTypes.length);
-  for (const typeOid of parameterTypes) {
-    writer.writeUInt32(typeOid);
+  const count = parameterTypes.length;
+  const message = descriptionMessage('t', count, 4 * count);
+  for (let i = 0; i < count; i++) {
+    message.writeUInt32BE(parameterTypes[i]!, 7 + 4 * i);
   }
-  return encodeBackendMessage('t', writer.toBuffer());
+  return message;
+}
+
+function checkFormatCount(formats: readonly WireFormat[], count: number): void {
+  if (formats.length > 1 && formats.length !== count) {
+    throw new PostgresError('Format code count does not match the number of values', { code: '08P01' });
+  }
 }
 
 export function expandFormats(formats: readonly WireFormat[], count: number): WireFormat[] {
@@ -137,29 +153,38 @@ export function expandFormats(formats: readonly WireFormat[], count: number): Wi
   if (formats.length === 1) {
     return Array.from({ length: count }, () => formats[0] ?? 0);
   }
-  if (formats.length !== count) {
-    throw new PostgresError('Format code count does not match the number of values', { code: '08P01' });
-  }
+  checkFormatCount(formats, count);
   return [...formats];
 }
 
 export function encodeRowDescription(columns: readonly ResultColumn[], formats: readonly WireFormat[], encoding: PostgresTextCodec = utf8Codec): Buffer {
-  const expanded = expandFormats(formats, columns.length);
-  if (columns.length > 0xffff) {
+  const count = columns.length;
+  checkFormatCount(formats, count);
+  if (count > 0xffff) {
     throw new PostgresError('Too many result columns', { code: '54000' });
   }
-  const writer = new BufferWriter(encoding).writeUInt16(columns.length);
-  columns.forEach((column, index) => {
-    writer
-      .writeCString(column.name)
-      .writeUInt32(column.tableOid ?? 0)
-      .writeInt16(column.attributeNumber ?? 0)
-      .writeUInt32(column.typeOid ?? 25)
-      .writeInt16(column.typeSize ?? integerSize(column.typeOid) ?? -1)
-      .writeInt32(column.typeModifier ?? -1)
-      .writeInt16(expanded[index] ?? 0);
+  // Each field has a terminated name followed by 18 bytes of fixed-width metadata.
+  let length = 19 * count;
+  const names = columns.map(({ name }) => {
+    if (name.includes('\0')) throw new TypeError('CString values cannot contain a zero byte');
+    const value = encoding.name === 'UTF8' ? name : encoding.encode(name);
+    length += encodedFieldLength(value, encoding);
+    return value;
   });
-  return encodeBackendMessage('T', writer.toBuffer());
+  const message = descriptionMessage('T', count, length);
+  let offset = 7;
+  for (let i = 0; i < count; i++) {
+    const column = columns[i]!;
+    offset += writeEncodedField(message, offset, names[i]!, encoding);
+    message[offset++] = 0;
+    offset = message.writeUInt32BE(column.tableOid ?? 0, offset);
+    offset = message.writeInt16BE(column.attributeNumber ?? 0, offset);
+    offset = message.writeUInt32BE(column.typeOid ?? 25, offset);
+    offset = message.writeInt16BE(column.typeSize ?? integerSize(column.typeOid) ?? -1, offset);
+    offset = message.writeInt32BE(column.typeModifier ?? -1, offset);
+    offset = message.writeInt16BE(formatAt(formats, i), offset);
+  }
+  return message;
 }
 
 export type RowDescription = number | readonly ResultColumn[];
@@ -176,9 +201,7 @@ export function dataRowMessageLength(row: QueryRow, columns: RowDescription, for
   if (row.length !== columnCount) {
     throw new PostgresError('Query row does not match its result description');
   }
-  if (formats.length !== 0 && formats.length !== 1 && formats.length !== columnCount) {
-    expandFormats(formats, columnCount);
-  }
+  checkFormatCount(formats, columnCount);
   if (row.length > 0xffff) {
     throw new PostgresError('Too many values in a result row', { code: '54000' });
   }
