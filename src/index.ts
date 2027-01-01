@@ -74,3 +74,5 @@ export type {
 } from './types.js';
 export * from './wire.js';
 export { isPostgresError } from './errors.js';
+export type { ReplicationTransport } from './replication/stream.js';
+export type { RowDescription } from './protocol/messages.js';

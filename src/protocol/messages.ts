@@ -162,7 +162,7 @@ export function encodeRowDescription(columns: readonly ResultColumn[], formats: 
   return encodeBackendMessage('T', writer.toBuffer());
 }
 
-type RowDescription = number | readonly ResultColumn[];
+export type RowDescription = number | readonly ResultColumn[];
 
 export function encodeDataRow(row: QueryRow, columns: RowDescription, formats: readonly WireFormat[], encoding: PostgresTextCodec = utf8Codec): Buffer {
   const messageLength = dataRowMessageLength(row, columns, formats, encoding);

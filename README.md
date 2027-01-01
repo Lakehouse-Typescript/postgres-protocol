@@ -2,7 +2,7 @@
 
 Run parameterized queries, stream rows and follow changes from PostgreSQL in Node.js. If you’re building a query engine, the server API lets `psql` and PostgreSQL drivers connect to it.
 
-Node.js 22.15+ · [`postgres-protocol` on npm](https://www.npmjs.com/package/postgres-protocol) · [Quick start](#quick-start) · [Next step](#check-a-parameter-round-trip) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`postgres-protocol` on npm](https://www.npmjs.com/package/postgres-protocol) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#check-a-parameter-round-trip) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="install"></a>
 
@@ -60,3 +60,15 @@ positions, and acknowledgements.
 In the [local client and server example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/postgres-local.md), the client binds `41` to `$1` and receives `42`. Change just the bound value to `99` and check for `100` using the same SQL.
 
 [Client and pool API](docs/client.md) · [Server API](docs/server.md) · [Development](docs/development.md)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command imports `PostgresProtocolClient` from the archive and prints its name.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+(cd "$app" && node --input-type=module -e "import { PostgresProtocolClient } from 'postgres-protocol'; console.log(PostgresProtocolClient.name)")
+```
