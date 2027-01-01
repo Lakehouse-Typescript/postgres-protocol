@@ -1,5 +1,9 @@
 # PostgreSQL replication
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
+[Decode pgoutput changes](#decode-pgoutput-changes) · [Read raw WAL messages](#read-raw-wal-messages) · [Read physical WAL](#read-physical-wal) · [Acknowledge progress](#acknowledge-progress) · [End a stream](#end-a-stream)
+
 The client supports physical WAL streams and logical replication. Logical
 replication can return raw WAL messages or decoded **pgoutput** events.
 

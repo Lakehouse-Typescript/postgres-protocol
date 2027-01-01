@@ -1,5 +1,7 @@
 # PostgreSQL client
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 **PostgresProtocolClient** opens one connection to a PostgreSQL server.
 **PostgresProtocolPool** manages several reusable connections. Both support
 queries, query streaming, and COPY.
@@ -138,13 +140,15 @@ Primitive parameters such as strings, numbers, booleans, and bigints use text
 format. A JavaScript **Date** is sent as a UTC timestamp, which represents
 an instant. Years 1 through 9999 use ISO 8601. Other years use PostgreSQL's
 extended year or BC notation, with JavaScript year zero mapping to 1 BC.
-Use a **Date** with **timestamptz**. Pass a wall-clock
-**timestamp without time zone** as a string:
+A **Date** preserves milliseconds. For microsecond precision, bind a string
+with six fractional digits and keep the result in text format. Include a UTC
+offset for **timestamptz**. For a local wall-clock value, use **timestamp
+without time zone** as shown below.
 
 ~~~ts
 await client.query(
   'SELECT $1::timestamp',
-  ['2030-05-01 09:30:00'],
+  ['2030-05-01 09:30:00.123456'],
 );
 ~~~
 

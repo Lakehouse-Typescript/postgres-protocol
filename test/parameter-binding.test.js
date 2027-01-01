@@ -191,3 +191,14 @@ test('invalid and missing values fail before binding and SQL NULL remains explic
   assert.deepEqual(JSON.parse((await bound)[0].rows[0][0]), [[null, 1, 23]]);
   await statement.close();
 });
+
+test('text parameters preserve six fractional digits while Date uses milliseconds', async (t) => {
+  const client = await PostgresProtocolClient.connect(await start(t));
+  t.after(() => client.close());
+  const instant = '2030-05-01T09:30:00.123456Z';
+  const [result] = await client.query('snapshot', [instant, new Date(instant)]);
+  assert.deepEqual(JSON.parse(result.rows[0][0]), [
+    [hex(instant), 0, 0],
+    [hex('2030-05-01T09:30:00.123Z'), 0, 0],
+  ]);
+});

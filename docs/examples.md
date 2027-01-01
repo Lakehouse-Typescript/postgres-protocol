@@ -1,6 +1,8 @@
 # PostgreSQL wire protocol examples
 
-[Quick start](../README.md) · [Stream query results](#stream-query-results) · [Build a PostgreSQL server](#build-a-postgresql-server) · [Import paths](#import-paths) · [Protocol references](#protocol-references)
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
+[Stream query results](#stream-query-results) · [Build a PostgreSQL server](#build-a-postgresql-server) · [Import paths](#import-paths) · [Protocol references](#protocol-references)
 
 ## Stream query results
 
@@ -106,8 +108,7 @@ ends replication and closes statements before closing the connection.
 
 Import `isPostgresError` from `postgres-protocol` or
 `postgres-protocol/errors`. `isPostgresError(error, '23505')` narrows
-`error.code` to `'23505'`. Pass several values to match any of them, or just
-`error` to match the class.
+`error.code` to `'23505'`. Pass `error` alone to match the class. Pass several values to match any one of them.
 
 ## Development
 

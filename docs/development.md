@@ -1,5 +1,7 @@
 # Development
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [Features](../FEATURES.md)
+
 Use Node.js 22.15 or later.
 
 ## Install and run checks

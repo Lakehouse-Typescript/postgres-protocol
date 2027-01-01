@@ -2,11 +2,13 @@
 
 Run parameterized queries, stream rows and follow changes from PostgreSQL in Node.js. If you’re building a query engine, the server API lets `psql` and PostgreSQL drivers connect to it.
 
-Node.js 22.15+ · [`postgres-protocol` on npm](https://www.npmjs.com/package/postgres-protocol) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#check-a-parameter-round-trip) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`postgres-protocol` on npm](https://www.npmjs.com/package/postgres-protocol) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Check a parameter round trip](#check-a-parameter-round-trip) · [Features](https://github.com/Lakehouse-Typescript/postgres-protocol/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="install"></a>
 
 ## Quick start
+
+Send a parameterized query to a local PostgreSQL server and check the returned value. Start by installing the wire client.
 
 ~~~sh
 npm install postgres-protocol
@@ -63,7 +65,7 @@ In the [local client and server example](https://github.com/Lakehouse-Typescript
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command imports `PostgresProtocolClient` from the archive and prints its name.
+Run these commands from the repository root to test the package in a temporary project. The final command prints `PostgresProtocolClient`, confirming that the installed package exports it.
 
 ```sh
 npm install
