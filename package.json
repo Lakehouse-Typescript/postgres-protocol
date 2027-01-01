@@ -1,6 +1,6 @@
 {
   "name": "postgres-protocol",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Build PostgreSQL wire protocol clients and servers in TypeScript for Node.js, with COPY and replication support.",
   "repository": {
     "type": "git",
