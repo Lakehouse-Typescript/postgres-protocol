@@ -1,4 +1,4 @@
-# Postgres Protocol
+# Postgres Protocol - Build PostgreSQL wire clients and servers in TypeScript
 
 Run parameterized queries, stream rows and follow changes from PostgreSQL in Node.js. If you’re building a query engine, the server API lets `psql` and PostgreSQL drivers connect to it.
 
